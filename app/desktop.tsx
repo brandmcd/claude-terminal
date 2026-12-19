@@ -589,7 +589,6 @@ export function Desktop(props: {
 
   // The team board opens beside the chat on every load, even when a saved layout had it closed, so
   // the team sees the list each time they log in. They can still close it for the rest of the visit.
-  useEffect(() => { if (props.board) openWinSafe("board"); }, [props.board, openWinSafe]);
   const boardSnap = useBoard();
   const bc = boardCounts(props.board ? boardSnap.board : null);
 

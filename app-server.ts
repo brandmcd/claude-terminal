@@ -1,3 +1,5 @@
+import { equivalentModel, watchFallback } from "./provider-fallback";
+import { cancelResume } from "./subscription-resume";
 import { chatTitle, isAttachmentTitle } from "./chat-title";
 // app-server.ts
 // HTTP routes for the chat-app front-end (the "looks like the Claude app" interface).
@@ -10,15 +12,42 @@ import { delegationIndex } from "./delegated";
 import { dirname, join, resolve, basename } from "path";
 import { homedir } from "os";
 import { readdirSync, statSync, unlinkSync, rmSync, readFileSync, writeFileSync, mkdirSync, truncateSync, promises as fsp } from "fs";
+import { readOrSeedAppSessions, startCwd, spawnName } from "./app-sessions";
 import { loadMcp, upsertServer, removeServer, mcpServersForQuery } from "./app-mcp";
 import { startSignIn, finishSignIn } from "./app-mcp-signin";
 import { listMemory, readMemory, writeMemory, listSkills, readSkill, writeSkill, setSkillEnabled, type MemSkillCtx } from "./app-mem-skills";
 import { listSpawned, getSpawnedTranscript, type SpawnedCtx } from "./spawned";
 import { applyOp, readBoard, type Op } from "./board";
-import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getCapabilities, resolveEditPoints, onModelChoice, builtinMcpNames, type AppEvent, type AskNotifier, type SessionSettings } from "./app-runner";
-
 import { getCodexModels, getCodexUsage, getCodexUsageReady, isCodexModel, codexModelId, isCodexTranscriptPath, listCodexConversations, findCodexTranscript, codexMeta, replayCodexTranscript, deleteCodexConversation, forkCodexConversation } from "./codex-runner";
 import { continuedChatIds, readHandoff, handoffAtPath, findHandoff, listHandoffs, deleteHandoff, createHandoff, readLaunchContext, saveLaunchContext, deleteLaunchContext } from "./provider-handoff";
+
+// Keep fallback owner-only, matching the existing provider-transfer access boundary.
+function enableFallback(conv: NonNullable<ReturnType<typeof get>>, ctx: AppCtx, retry = false) {
+  if (ctx.guest || codexOff(ctx)) return;
+  watchFallback(conv, async () => {
+    try {
+      const model = equivalentModel(conv.model || "default");
+      if (isCodexModel(model) && !(await getCodexModels()).some(m => m.id === model)) throw new Error(`Fallback model unavailable: ${model}`);
+      const found = findTranscript(ctx, conv.id);
+      if (!found) throw new Error("Conversation history is not yet available for transfer");
+      const events = await replayAny(found.path);
+      const meta = await convMeta(found.path);
+      const title = pickTitle(conv.id, meta, await loadTitles(ctx.titlesFile), await loadAutoTitles(ctx.autoTitlesFile)) || "Continued chat";
+      const h = createHandoff(conv.id, model, conv.cwd, title, events);
+      const previous = readLaunchContext(conv.id)?.options;
+      const next = getOrCreate(h.id, { ...previous, cwd: conv.cwd, model, resume: undefined,
+        notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile, sharedTools: ctx.sharedTools,
+        settings: conv.settings.effortLevel ? { effortLevel: conv.settings.effortLevel === "max" ? "high" : conv.settings.effortLevel } : {} });
+      enableFallback(next, ctx, true);
+      cancelResume(conv.id);
+      conv.relayEvent({ t: "notice", kind: "info", text: `Rate limit reached. Continuing automatically with ${model}.` });
+      next.onEvent(e => { if (e.t !== "user" && e.t !== "closed") conv.relayEvent(e); });
+      await next.run("Continue the user's latest request from the transferred conversation. Check the prior tool results and current files, preserve completed work, and finish any remaining work. The previous provider hit its rate limit.");
+    } catch (error: any) {
+      conv.relayEvent({ t: "notice", kind: "info", text: `Automatic provider fallback could not continue: ${error.message || error}` });
+    }
+  }, retry);
+}
 
 async function replayAny(path: string): Promise<AppEvent[]> {
   const h = handoffAtPath(path);
@@ -27,6 +56,16 @@ async function replayAny(path: string): Promise<AppEvent[]> {
   const events = isCodexTranscriptPath(path) ? await replayCodexTranscript(path) : await replayTranscript(path);
   return [...seed, ...events];
 }
+
+import { wrappedApi } from "./wrapped";
+import { readRation, rationLine } from "./ration";
+import { addPlan, applyPlanEnv, cancelSignin, defaultName, finishSignin, isLoginPlan, planName, readPlan, readPlans, removePlan, renamePlan, setPlan, signinMode, startSignin, usablePlan, validateToken } from "./plan";
+
+applyPlanEnv(); // new Claude children inherit the active plan's token
+// A login plan's token is refreshed by the CLI during its usage query; poll every 5 min, then re-read the token for new children.
+setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
+import { Conversation, getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getCapabilities, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, builtinMcpNames, type AppEvent, type AskNotifier, type SessionSettings } from "./app-runner";
+import { sessionHolders, heldMessage } from "./session-lock";
 
 // Curated Kokoro voices (validated against the local TTS sidecar). Default af_heart matches the
 // sidecar's own default. The picker in Settings lets the user switch male/female/accent.
@@ -42,6 +81,7 @@ const TTS_VOICES = [
 ];
 
 export interface AppCtx {
+  codexWindowShares?: (resetsAt: string | null, seconds: number) => Record<string, number> | null;
   sharedTools?: { url: string; owner: string; vault: string };
   allowed: (req: Request) => boolean;
   cors: (req: Request) => Record<string, string>;
@@ -63,6 +103,7 @@ export interface AppCtx {
   codexModels?: string[]; // cfg.appCodexModels: GPT ids a guest may pick (FTC and FRC accounts, 2026-11-06)
   maxEffort?: string; // cfg.appMaxEffort: highest effort the menu offers and the server accepts (FTC accounts: "xhigh")
   board?: boolean; // cfg.appBoard: serve the team to-do board (board.ts) and show its window
+  noDelete?: boolean; // cfg.appNoDelete: refuse chat deletes and hide Delete in the client (FTC accounts, 2026-12-14)
   sketchDir?: string; // cfg.appSketchDir: where the Sketchpad window saves PNGs; unset hides the window
   inventoryFile?: string; // cfg.appInventoryFile: the parts inventory JSON the Parts Inventory window reads; unset hides it
   favoritesFile: string; // JSON array of favorited session ids (server-side so it syncs across devices)
@@ -77,6 +118,7 @@ export interface AppCtx {
   notifyAsk?: AskNotifier; // push a PWA notification when Claude asks and no client is watching
   ownerUsage?: () => { output5h: number; url: string } | null; // rolling 5h output + link to the usage page
   activeUsers?: () => number | null; // local users active on this box in the last ~15 min (null = unknown, e.g. guest sidecar with no DB)
+  configPath?: string; // config.json this server loaded; the Wrapped scan reads the same file
   subscriptionWarnPct?: number; // 5-hour utilisation at/above which the shared-limit toast fires (config.subscriptionWarnPct)
 }
 
@@ -94,6 +136,12 @@ const seenSends = new Map<string, { at: number; id: string }>();
 // dir so no collector or conversation list ever reads it).
 const DELETED_DIR = join(process.env.HOME || homedir(), ".local/state/claude-terminal/deleted");
 const SEND_DEDUP_TTL_MS = 2 * 60 * 1000;
+// The last model a transcript ran on (replayTranscript ends with one). Sent as `model` for a chat
+// with no stored choice, so a cached reload that fetches a delta with no events still shows it.
+function lastModelEvent(events: AppEvent[]): string | null {
+  for (let i = events.length - 1; i >= 0; i--) { const e = events[i]; if (e.t === "model") return e.model; }
+  return null;
+}
 function dedupSeen(cid: unknown): { id: string } | null {
   if (typeof cid !== "string" || !cid) return null;
   const now = Date.now();
@@ -116,10 +164,22 @@ async function loadModelChoices(file: string): Promise<Record<string, string>> {
   catch { modelChoices = {}; }
   return modelChoices!;
 }
+// The plan each chat's next turn starts on, by session id: same shape and place as the model choices.
+// Read at boot, written on a pick and at each process start.
+let planChoices: Record<string, string> = {};
+let planChoicesFile = "";
+function savePlanChoice(id: string, plan: string) {
+  if (planChoices[id] === plan) return;
+  planChoices[id] = plan;
+  void Bun.write(planChoicesFile, JSON.stringify(planChoices)).catch(() => {});
+}
 function ensureModelChoices(ctx: AppCtx) {
   if (modelChoicesFile) return;
   const file = join(dirname(ctx.mcpFile), "claude-app-models.json"); // beside the other claude-app-* state
   modelChoicesFile = file;
+  planChoicesFile = join(dirname(ctx.mcpFile), "claude-app-plans.json");
+  try { const o = JSON.parse(readFileSync(planChoicesFile, "utf8")); if (o && typeof o === "object") planChoices = o; } catch { /* none yet */ }
+  onPlanChoice(savePlanChoice);
   onModelChoice((id, model) => {
     void loadModelChoices(file).then((m) => {
       if (m[id] === model) return;
@@ -127,6 +187,59 @@ function ensureModelChoices(ctx: AppCtx) {
       return Bun.write(file, JSON.stringify(m));
     }).catch(() => {});
   });
+}
+// #endregion
+
+// #region app sessions: which SDK transcripts are chats
+// Apps on this box (email agent, classifiers, wiki sync) run their own SDK or `claude -p` sessions.
+// Their transcripts stay in ~/.claude/projects because the usage leaderboard bills the owner from
+// there, so hiding them by folder (extraUsers) would also move the billing. Instead a transcript is a
+// chat when it is an interactive terminal tab (entrypoint "cli"), has no entrypoint (older CLI), or
+// its session id was started by this runner (recorded here at init, forks included). A missing list
+// is seeded with every existing transcript (app-sessions.ts).
+let appSessions: Set<string> | null = null;
+let appSessionsFile = "";
+function loadAppSessions(ctx: AppCtx): Set<string> {
+  if (appSessions) return appSessions;
+  appSessionsFile = join(dirname(ctx.mcpFile), "claude-app-sessions.json"); // beside the other claude-app-* state
+  appSessions = readOrSeedAppSessions(appSessionsFile, ctx.dataDir);
+  onAppSession((id) => {
+    const s = loadAppSessions(ctx);
+    if (s.has(id)) return;
+    s.add(id);
+    try { writeFileSync(appSessionsFile, JSON.stringify([...s])); } catch (e) { console.error("[app-sessions] write failed:", e); }
+  });
+  return appSessions;
+}
+// #region spawned chats — claude-spawn starts an ordinary /app chat (POST /sessions/spawn)
+// Until 2026-11-21 a spawn was a terminal tab in tmux. The chat page listed it and, on a typed
+// message, resumed its id in a second process. Now the server owns the only process from the start.
+// id -> spawn name, kept so a resume (restart-wake, a reopen) runs with CLAUDE_SPAWNED_TAB again.
+let spawned: Record<string, string> | null = null;
+const spawnedFile = (ctx: AppCtx) => join(dirname(ctx.mcpFile), "claude-app-spawned.json"); // beside the other claude-app-* state
+function loadSpawned(ctx: AppCtx): Record<string, string> {
+  if (spawned) return spawned;
+  spawned = {};
+  try { const o: unknown = JSON.parse(readFileSync(spawnedFile(ctx), "utf8")); if (o && typeof o === "object" && !Array.isArray(o)) spawned = o as Record<string, string>; }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[app-spawned] read failed:", e); }
+  return spawned;
+}
+export function startSpawned(ctx: AppCtx, o: { prompt: string; cwd: string; name?: unknown; model?: string }): { id: string; name: string } {
+  loadAppSessions(ctx); // registers the hook that lists this chat
+  ensureModelChoices(ctx);
+  const name = spawnName(o.name);
+  const conv = getOrCreate(null, { cwd: o.cwd, model: o.model, spawnName: name, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
+  const m = loadSpawned(ctx);
+  m[conv.id] = name;
+  try { writeFileSync(spawnedFile(ctx), JSON.stringify(m)); } catch (e) { console.error("[app-spawned] write failed:", e); }
+  tlog("accept", { route: "spawn", conv: conv.id, name, chars: o.prompt.length, cwd: o.cwd });
+  void conv.run(o.prompt, undefined, false); // a brief is not a person typing: it renders as a notice
+  return { id: conv.id, name };
+}
+// #endregion
+
+function isChat(id: string, entry: string | null | undefined, ctx: AppCtx): boolean {
+  return !entry || entry === "cli" || loadAppSessions(ctx).has(id);
 }
 // #endregion
 
@@ -157,7 +270,7 @@ async function saveReads(file: string) { if (readMap) await Bun.write(file, JSON
 // #region AI conversation titles — a short Haiku summary instead of the first line of the message.
 // Generated once per conversation (in the background off the list path) and cached server-side so it
 // syncs across devices and never regenerates. A user rename still wins over it.
-const HIDDEN_TAG = /\s*<(voice-mode|turn-context)>[\s\S]*?<\/\1>\s*/g; // mirror app-runner's HIDDEN_STRIP
+const HIDDEN_TAG = /\s*<(voice-mode|turn-context|title-request)>[\s\S]*?<\/\1>\s*/g; // mirror app-runner's HIDDEN_STRIP
 let autoTitleMap: Record<string, string> | null = null;
 const titleInFlight = new Set<string>();
 async function loadAutoTitles(file: string): Promise<Record<string, string>> {
@@ -187,6 +300,19 @@ async function saveTitles(file: string) { if (titleMap) await Bun.write(file, JS
 // #endregion
 
 const enc = (s: string) => encodeURIComponent(s);
+
+// A finished sign-in only stores the token; every running chat still holds the server as needs-auth
+// until it reconnects, so the status and the red dot stayed stale. Reconnect it everywhere.
+async function reconnectEverywhere(name: string): Promise<string[]> {
+  const errors: string[] = [];
+  for (const c of runningConversations()) { try { await c.mcpReconnect(name); } catch (e: any) { errors.push(String(e?.message || e)); } }
+  return errors;
+}
+
+// MCP sign-ins in flight, by the OAuth state in their URL: which chat started it, for which server.
+// In memory: a restart drops them, and the sign-in is simply started again.
+const mcpAuthPending = new Map<string, { conv: string; name: string; at: number }>();
+const mcpAuthLast = new Map<string, string>(); // server name -> chat of its latest sign-in (pasted-URL path)
 
 function jsonRes(body: unknown, ctx: AppCtx, req: Request, status = 200) {
   return Response.json(body, { status, headers: { ...ctx.cors(req), "Cache-Control": "no-store" } });
@@ -268,7 +394,7 @@ async function listConversations(ctx: AppCtx): Promise<{ path: string; sessionId
 // call read and JSON-parsed the whole file (see the replay cache note in app-runner.ts for what
 // that churn did to the process). One small object per file, so no bound is needed. Handoff and
 // Codex rows and the launch-context model override are read fresh, outside the cache.
-type ConvMeta = { title: string | null; cwd: string | null; first?: string | null; aiTitle?: string | null; model?: string; settings?: SessionSettings };
+type ConvMeta = { title: string | null; cwd: string | null; first?: string | null; aiTitle?: string | null; entry?: string | null; model?: string; settings?: SessionSettings };
 const metaCache = new Map<string, { size: number; mtimeMs: number; meta: ConvMeta }>();
 async function convMeta(path: string): Promise<ConvMeta> {
   const h = handoffAtPath(path);
@@ -288,13 +414,15 @@ async function readConvMeta(path: string): Promise<ConvMeta> {
   let cwd: string | null = null;
   let first: string | null = null;      // stripped first user text, for the fallback title + AI-title seed
   let aiTitle: string | null = null; // the <title> the first assistant reply emits
+  let entry: string | null = null;   // entrypoint of the first user row: "cli" tab, "sdk-ts"/"sdk-cli" program
   let text: string;
-  try { text = await Bun.file(path).text(); } catch { return { title, cwd, first, aiTitle }; }
+  try { text = await Bun.file(path).text(); } catch { return { title, cwd, first, aiTitle, entry }; }
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let o: any; try { o = JSON.parse(line); } catch { continue; }
     if (!cwd && o.cwd) cwd = o.cwd;
     if (typeof o.message?.model === "string") model = o.message.model;
+    if (!entry && o.type === "user" && o.entrypoint) entry = String(o.entrypoint);
     if (o.type === "summary" && o.summary) { title = String(o.summary).slice(0, 100); }
     if (!first && o.type === "user" && o.message) {
       const c = o.message.content;
@@ -302,6 +430,8 @@ async function readConvMeta(path: string): Promise<ConvMeta> {
       txt = txt.replace(HIDDEN_TAG, "").trim(); // drop the appended <turn-context>/<voice-mode> block
       if (txt && !txt.startsWith("<")) first = txt.slice(0, 16000);
     }
+    // A first message a hook blocked has no user row: its text is in the block record.
+    if (!first && o.type === "system") { const txt = hookBlockedPrompt(o); if (txt) first = txt.replace(/\s+/g, " ").slice(0, 400); }
     if (!aiTitle && o.type === "assistant" && o.message) {
       const c = o.message.content;
       const txt = Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join("") : (typeof c === "string" ? c : "");
@@ -309,7 +439,7 @@ async function readConvMeta(path: string): Promise<ConvMeta> {
       if (m && m[1].trim()) aiTitle = m[1].replace(/\s+/g, " ").trim().slice(0, 80);
     }
   }
-  return { title, cwd, first, aiTitle, model };
+  return { title, cwd, first, aiTitle, entry, model };
 }
 
 function findTranscript(ctx: AppCtx, sessionId: string): { path: string; project: string } | null {
@@ -350,13 +480,20 @@ const shortCid = (c: unknown) => (typeof c === "string" && c ? c.slice(0, 8) : "
 // gap, which is exactly the resume path any dropped connection already uses.
 const MAX_STREAM_MS = 3 * 60_000; // was 10 min. Behind Zoraxy a client's leaked subscriber only reaps on THIS timer (cancel/abort never fire), so at any reconnect rate the pile = rate x lifetime; 3 min keeps it small while the resume cursor makes the extra reconnects invisible.
 
+// Every open stream also hears that the chat list changed (a chat was created), so each screen with
+// a chat open refreshes its sidebar at once. Not a conversation event: not logged, no _seq.
+const listListeners = new Set<() => void>();
+function notifyListChanged() { for (const fn of listListeners) { try { fn(); } catch {} } }
+
 function sseStream(conv: ReturnType<typeof getOrCreate>, ctx: AppCtx, req: Request, fromNow = false): Response {
   let unsub = () => {};
+  let onList: (() => void) | null = null;
   let ping: ReturnType<typeof setInterval> | null = null;
   let life: ReturnType<typeof setTimeout> | null = null;
   const cleanup = () => {
     if (ping) { clearInterval(ping); ping = null; }
     if (life) { clearTimeout(life); life = null; }
+    if (onList) { listListeners.delete(onList); onList = null; }
     unsub(); unsub = () => {};
   };
   // EventSource replays its own last id on an automatic reconnect. The URL can't change between
@@ -408,6 +545,8 @@ function sseStream(conv: ReturnType<typeof getOrCreate>, ctx: AppCtx, req: Reque
       // JavaScript, so the client could not tell a quiet stream from a dead one and guessed with a
       // timer. If the client is gone the enqueue throws (caught) and the stream is torn down.
       ping = setInterval(() => { try { controller.enqueue(enc2.encode(`data: {"t":"hb"}\n\n`)); } catch { cleanup(); } }, 15_000);
+      onList = () => { try { controller.enqueue(enc2.encode(`data: {"t":"convs"}\n\n`)); } catch { cleanup(); } };
+      listListeners.add(onList);
       // Bun aborts the request signal when it notices the client is gone (covers what cancel misses).
       try { req.signal.addEventListener("abort", () => shut("abort"), { once: true }); } catch { /* no signal on this runtime */ }
       // Retire the stream on schedule so a socket we cannot prove is dead cannot leak forever.
@@ -448,6 +587,7 @@ function sessionSettingsFrom(raw: unknown, ctx: AppCtx): SessionSettings | undef
 
 export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promise<Response | null> {
   ensureModelChoices(ctx);
+  loadAppSessions(ctx); // registers the init hook before any chat can start
   try { return await handleAppRoutes(req, path, ctx); }
   catch (error: any) { return jsonRes({ error: String(error?.message || "Request failed") }, ctx, req, 400); }
 }
@@ -458,7 +598,7 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
   if (path !== "/app" && !path.startsWith("/app/")) return null;
 
   // CORS preflight
-  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...ctx.cors(req), "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "Content-Type" } });
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...ctx.cors(req), "Access-Control-Allow-Methods": "GET,POST,PATCH,DELETE,OPTIONS", "Access-Control-Allow-Headers": "Content-Type" } });
 
   // Everything below requires the owner.
   if (!ctx.allowed(req)) return new Response("Forbidden", { status: 403, headers: ctx.cors(req) });
@@ -490,6 +630,64 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
   }
 
   // --- API ---
+  // Plans: Shared (the injected or logged-in token) plus any number of connected plans. Each chat runs
+  // on its own; `plan` here is the selection, the plan a new chat starts on.
+  const planBody = () => ({
+    plans: [{ id: "shared", label: "Shared" }, ...readPlans().map((p) => ({ id: p.id, label: p.name, login: isLoginPlan(p.id) }))],
+    plan: readPlan(), signin: signinMode(),
+  });
+  const planErr = (error: string) => jsonRes({ error }, ctx, req, 400);
+  if (req.method === "GET" && path === "/app/api/plan") return jsonRes(planBody(), ctx, req);
+  if (req.method === "POST" && path === "/app/api/plan") {
+    let b: any = {}; try { b = await req.json(); } catch {}
+    if (typeof b.plan !== "string") return planErr("Bad plan");
+    // A pick changes the selection, and with `id` that chat: from its next turn (app-runner setPlanChoice).
+    const err = setPlan(b.plan);
+    if (err) return planErr(err);
+    if (typeof b.id === "string" && /^[A-Za-z0-9-]{6,}$/.test(b.id)) {
+      get(b.id)?.setPlanChoice(b.plan);
+      savePlanChoice(b.id, usablePlan(b.plan));
+    }
+    return jsonRes(planBody(), ctx, req);
+  }
+  // A connected plan's own 5-hour and weekly limits: ?plan=<id> (the open chat's), else the selection.
+  if (req.method === "GET" && path === "/app/api/plan/usage") {
+    const asked = new URL(req.url).searchParams.get("plan");
+    const id = asked ? usablePlan(asked) : readPlan();
+    if (id === "shared") return jsonRes({ plan: "shared" }, ctx, req);
+    const name = planName(id) ?? "Plan";
+    if (!isLoginPlan(id)) return jsonRes({ plan: id, name, error: "Plan limits unavailable" }, ctx, req);
+    const u = getPlanUsage(id);
+    return jsonRes(u ? { plan: id, name, fiveHour: u.fiveHour, sevenDay: u.sevenDay } : { plan: id, name, pending: true }, ctx, req);
+  }
+  if (req.method === "POST" && path === "/app/api/plan/signin" && signinMode() === "flow") {
+    const url = await startSignin();
+    return url ? jsonRes({ url }, ctx, req) : planErr("Sign-in failed");
+  }
+  if (req.method === "POST" && path === "/app/api/plan/signin/code" && signinMode() === "flow") {
+    let b: any = {}; try { b = await req.json(); } catch {}
+    const r = typeof b.code === "string" ? await finishSignin(b.code) : { error: "Code not accepted" };
+    return "error" in r ? planErr(r.error) : jsonRes({ ...planBody(), added: r.id }, ctx, req);
+  }
+  if (req.method === "POST" && path === "/app/api/plan/token") {
+    let b: any = {}; try { b = await req.json(); } catch {}
+    const t = typeof b.token === "string" ? b.token.trim() : "";
+    if (!/^sk-ant-[A-Za-z0-9_-]{20,}$/.test(t) || !(await validateToken(t))) return planErr("Token rejected");
+    const r = addPlan(defaultName(), t);
+    return "error" in r ? planErr(r.error) : jsonRes({ ...planBody(), added: r.id }, ctx, req);
+  }
+  const planRoute = /^\/app\/api\/plan\/([a-z0-9]{8})$/.exec(path);
+  if (planRoute && req.method === "PATCH") {
+    let b: any = {}; try { b = await req.json(); } catch {}
+    const err = renamePlan(planRoute[1], b.name);
+    return err ? planErr(err) : jsonRes(planBody(), ctx, req);
+  }
+  if (planRoute && req.method === "DELETE") {
+    cancelSignin();
+    const err = removePlan(planRoute[1]);
+    if (!err) dropPlanUsage(planRoute[1]);
+    return err ? planErr(err) : jsonRes(planBody(), ctx, req);
+  }
   if (req.method === "GET" && path === "/app/api/models") {
     // Prefer the CLI's live supported-models menu, then ADD anything this box is configured to
     // offer that the menu left out. Upstream replaced the config list outright, but the CLI menu
@@ -549,7 +747,7 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
     // instance uses its configured appDefaultModel instead (its menu already leads with it).
     let defaultModel: string | undefined = ctx.guest ? ctx.defaultModel : undefined;
     if (!ctx.guest) { try { const st = JSON.parse(await Bun.file(join(ctx.claudeDir, "settings.json")).text()); if (typeof st?.model === "string" && st.model) defaultModel = st.model; } catch { /* no settings */ } }
-    return jsonRes({ guest: !!ctx.guest, board: !!ctx.board, sketch: !!ctx.sketchDir, inventory: !!ctx.inventoryFile, models, moreModels, defaultModel, commands, agents, defaultCwd: ctx.defaultCwd, voice: !!(ctx.sttUrl && (ctx.ttsUrl || ctx.elevenLabs)), voices: ctx.elevenLabs ? ctx.elevenLabs.voices : ctx.ttsUrl ? TTS_VOICES : [], defaultVoice: ctx.elevenLabs ? ctx.elevenLabs.voices[0].id : "af_heart" }, ctx, req);
+    return jsonRes({ guest: !!ctx.guest, noDelete: !!ctx.noDelete, board: !!ctx.board, sketch: !!ctx.sketchDir, inventory: !!ctx.inventoryFile, models, moreModels, defaultModel, commands, agents, defaultCwd: ctx.defaultCwd, voice: !!(ctx.sttUrl && (ctx.ttsUrl || ctx.elevenLabs)), dictation: !!ctx.sttUrl, voices: ctx.elevenLabs ? ctx.elevenLabs.voices : ctx.ttsUrl ? TTS_VOICES : [], defaultVoice: ctx.elevenLabs ? ctx.elevenLabs.voices[0].id : "af_heart" }, ctx, req);
   }
 
   // --- MCP server management (the tools the LLM can call in /app chats) ---
@@ -559,8 +757,79 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
     const servers = await loadMcp(ctx.mcpFile);
     const id = new URL(req.url).searchParams.get("id") || "";
     const live = id ? get(id) : undefined;
-    const status = live ? await live.mcpStatus() : [];
+    // No running chat behind this view: any running chat answers for plugin and claude.ai servers,
+    // whose sign-in state is the same in every chat.
+    const from = live || runningConversations()[0];
+    const status = from ? await from.mcpStatus() : [];
     return jsonRes({ servers, builtins: builtinMcpNames(), status, live: !!live }, ctx, req);
+  }
+  // Servers waiting on a sign-in, across every running chat (the dot on the Connections button).
+  if (req.method === "GET" && path === "/app/api/mcp/attention") {
+    const names = new Set<string>();
+    for (const c of runningConversations()) for (const st of await c.mcpStatus()) if (st.status === "needs-auth") names.add(st.name);
+    return jsonRes({ needsAuth: [...names] }, ctx, req);
+  }
+  // Start a server's sign-in: { name, id? }. Answers with the URL to open. The redirect comes back
+  // to /app/mcp-callback on this same origin; a provider that refuses a custom redirect falls back
+  // to the CLI's localhost one (redirectScheme "localhost"), and then the browser's final address
+  // is pasted back through /app/api/mcp/auth/callback.
+  if (req.method === "POST" && path === "/app/api/mcp/auth") {
+    let b: any = {}; try { b = await req.json(); } catch {}
+    const name = String(b.name || "");
+    if (!name) return jsonRes({ error: "name required" }, ctx, req, 400);
+    const conv = (b.id ? get(String(b.id)) : undefined) || runningConversations()[0];
+    if (!conv) return jsonRes({ error: "no running chat" }, ctx, req, 409);
+    const origin = req.headers.get("origin") || (req.headers.get("x-forwarded-host") ? `${req.headers.get("x-forwarded-proto") || "https"}://${req.headers.get("x-forwarded-host")}` : "");
+    try {
+      const r = await conv.mcpAuthenticate(name, origin ? `${origin}/app/mcp-callback` : undefined);
+      if (!r?.authUrl) return jsonRes({ error: "no sign-in URL", detail: r }, ctx, req, 502);
+      const state = r.state || (() => { try { return new URL(r.authUrl).searchParams.get("state") || ""; } catch { return ""; } })();
+      if (state) mcpAuthPending.set(state, { conv: conv.id, name, at: Date.now() });
+      mcpAuthLast.set(name, conv.id);
+      tlog("mcp-auth", { conv: conv.id, name, scheme: r.redirectScheme || "-", callback: r.callbackExpected ? 1 : 0 });
+      return jsonRes({ ok: true, ...r }, ctx, req);
+    } catch (e: any) { return jsonRes({ error: String(e?.message || e) }, ctx, req, 502); }
+  }
+  // The provider's redirect after a sign-in. Hands the whole URL to the chat that started the flow.
+  if (req.method === "GET" && path === "/app/mcp-callback") {
+    const u = new URL(req.url);
+    const p = mcpAuthPending.get(u.searchParams.get("state") || "");
+    const page = (title: string, ok: boolean) => new Response(
+      `<!doctype html><meta name="viewport" content="width=device-width"><title>${title}</title><body style="font:16px system-ui;background:#1c1917;color:#e7e5e4;display:grid;place-items:center;height:100vh;margin:0"><div>${ok ? "&#10003; " : ""}${title}</div>${ok ? "<script>setTimeout(()=>window.close(),800)</script>" : ""}`,
+      { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+    const esc = (t: string) => t.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
+    if (!p) return page("Sign-in expired", false);
+    const conv = get(p.conv);
+    if (!conv) return page("Chat closed", false);
+    const fwdHost = req.headers.get("x-forwarded-host");
+    const full = fwdHost ? `${req.headers.get("x-forwarded-proto") || "https"}://${fwdHost}${u.pathname}${u.search}` : req.url;
+    try {
+      await conv.mcpSubmitCallback(p.name, full);
+      mcpAuthPending.delete(u.searchParams.get("state") || "");
+      await reconnectEverywhere(p.name);
+      tlog("mcp-auth-done", { conv: conv.id, name: p.name });
+      return page(`${esc(p.name)} connected`, true);
+    } catch (e: any) { return page(`Sign-in failed: ${esc(String(e?.message || e))}`, false); }
+  }
+  // The localhost fallback: { name, url } with the address the browser ended on.
+  if (req.method === "POST" && path === "/app/api/mcp/auth/callback") {
+    let b: any = {}; try { b = await req.json(); } catch {}
+    const name = String(b.name || ""), url = String(b.url || "");
+    let state = ""; try { state = new URL(url).searchParams.get("state") || ""; } catch { return jsonRes({ error: "not a URL" }, ctx, req, 400); }
+    const convId = mcpAuthPending.get(state)?.conv || mcpAuthLast.get(name);
+    const conv = convId ? get(convId) : undefined;
+    if (!conv) return jsonRes({ error: "no sign-in in progress" }, ctx, req, 409);
+    try { await conv.mcpSubmitCallback(name, url); mcpAuthPending.delete(state); await reconnectEverywhere(name); return jsonRes({ ok: true }, ctx, req); }
+    catch (e: any) { return jsonRes({ error: String(e?.message || e) }, ctx, req, 502); }
+  }
+  // Reconnect one server in every running chat (after a claude.ai connector sign-in, which has no
+  // callback to us): { name }.
+  if (req.method === "POST" && path === "/app/api/mcp/reconnect") {
+    let b: any = {}; try { b = await req.json(); } catch {}
+    const name = String(b.name || "");
+    if (!name) return jsonRes({ error: "name required" }, ctx, req, 400);
+    const errors = await reconnectEverywhere(name);
+    return jsonRes({ ok: !errors.length, errors }, ctx, req);
   }
   // Add or update a server: { name, config, applyTo? }. Takes effect on the next new chat; pass
   // applyTo=<id> to also push it live into that running conversation via setMcpServers.
@@ -716,6 +985,14 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
     } catch (e: any) { return jsonRes({ error: String(e?.message || e) }, ctx, req, 400); }
   }
 
+  // #region wrapped: the yearly recap. The scan runs in its own process (wrapped-scan.ts); this only reads the result and starts it.
+  if ((path === "/app/api/wrapped" || path.startsWith("/app/api/wrapped/")) && ctx.configPath) {
+    const body = req.method === "POST" && path.endsWith("/seen") ? await req.json().catch(() => null) : undefined;
+    const r = wrappedApi(req.method, new URL(req.url).searchParams, path.slice("/app/api/wrapped".length), ctx.configPath, { body });
+    return jsonRes(r.body, ctx, req, r.status);
+  }
+  // #endregion
+
   // --- Voice mode proxies (owner-gated above). Forward to the loopback Whisper/Kokoro
   //     services so the mic audio + synthesized speech never leave the box unproxied. ---
   if (req.method === "POST" && path === "/app/api/stt") {
@@ -847,6 +1124,7 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
   // Owner's rolling 5-hour output tokens + a link to the full usage page (terminal-side dashboard),
   // plus the claude.ai subscription rate-limit windows (the real "session limit" — 5-hour + weekly),
   // sourced live from the SDK /usage API. `subscription` is null until the first background fetch lands.
+  if (req.method === "GET" && path === "/app/api/ration") return jsonRes(readRation() ?? { active: false }, ctx, req);
   if (req.method === "GET" && path === "/app/api/usage") {
     const u = ctx.ownerUsage?.();
     const subscription = getSubscriptionUsage();
@@ -858,7 +1136,13 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
 
   if (req.method === "GET" && path === "/app/api/codex/usage") {
     if (ctx.guest) return jsonRes({ error: "Owner account required" }, ctx, req, 403);
-    return jsonRes(await getCodexUsageReady(), ctx, req);
+    const usage = await getCodexUsageReady();
+    const withShares = <T extends { resetsAt: string | null }>(win: T | null, seconds: number) => win ? { ...win, by_user: ctx.codexWindowShares?.(win.resetsAt, seconds) ?? null } : null;
+    return jsonRes(usage ? { ...usage,
+      fiveHour: withShares(usage.fiveHour, 5 * 3600),
+      sevenDay: withShares(usage.sevenDay, 7 * 86400),
+      windows: usage.windows?.map(win => withShares(win, (win.windowDurationMins || 0) * 60)),
+    } : null, ctx, req);
   }
 
   if (req.method === "GET" && path === "/app/api/favorites") {
@@ -911,11 +1195,25 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
       const r = rows[i];
       const meta = await convMeta(r.path);
       if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h))) continue;
+      if (!isChat(r.sessionId, meta.entry, ctx) && !titles[r.sessionId]) continue; // another app's SDK run
       const title = pickTitle(r.sessionId, meta, titles, autoTitles);
       if (!title) continue;
       out.push({ sessionId: r.sessionId, title, cwd: meta.cwd, mtime: r.mtime, project: r.project, model: meta.model, provider: isCodexModel(meta.model) ? "codex" : "claude" } as ConvRow);
     }
     const hasMore = i < rows.length;
+    // A chat exists from the moment its first message is sent: until its transcript has a title of
+    // its own, the first page lists it under that message.
+    if (offset === 0) {
+      const present = new Set(out.map((o) => o.sessionId));
+      for (const c of startedChats()) {
+        if (present.has(c.id) || ctx.historyHide.some((h) => (c.cwd || "").startsWith(h))) continue;
+        const t = findTranscript(ctx, c.id);
+        if (t && pickTitle(c.id, await convMeta(t.path), titles, autoTitles)) continue; // listed from its transcript, on its own page
+        const title = c.text.replace(HIDDEN_TAG, "").replace(/\s+/g, " ").trim().slice(0, 400);
+        if (title) out.push({ sessionId: c.id, title, cwd: c.cwd, mtime: c.at, project: "" });
+      }
+      out.sort((a, b) => b.mtime - a.mtime);
+    }
     // First page always carries the favorited conversations too — even if a starred chat has aged
     // out of the recent window it must never vanish from the Favorites section.
     let favorites: ConvRow[] = [];
@@ -943,6 +1241,7 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
   // Delete a conversation: remove its transcript (+ any subagents sidecar dir) and drop it from
   // favorites/titles. Guarded to the data dir and refuses agent/automation dirs.
   if (req.method === "POST" && path === "/app/api/delete") {
+    if (ctx.noDelete) return jsonRes({ error: "Deleting chats is turned off on this account." }, ctx, req, 403);
     let b: any = {}; try { b = await req.json(); } catch {}
     const id = String(b.id || "");
     if (!/^[A-Za-z0-9-]{6,}$/.test(id)) return jsonRes({ error: "bad id" }, ctx, req, 400);
@@ -1003,10 +1302,11 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
     const live = get(requestedId);
     const id = live?.id || requestedId;
     const found = findTranscript(ctx, id);
-    if (!found && live) return jsonRes({ sessionId: id, cwd: live.cwd, model: live.model, events: [], evTotal: 0, delta: false, live: true, busy: live.busy, phase: live.phase, pendingAsks: live.listPendingAsks() }, ctx, req);
-    if (!found) return jsonRes({ error: "not found" }, ctx, req, 404);
-    const events = await replayAny(found.path);
-    const meta = await convMeta(found.path);
+    // A chat whose first message was just sent has no transcript until its process is up: it opens
+    // (on any screen) with that message, and the stream carries the rest.
+    if (!found && !live?.firstText) return jsonRes({ error: "not found" }, ctx, req, 404);
+    const events = found ? await replayAny(found.path) : [{ t: "user", text: live!.firstText!.replace(HIDDEN_TAG, "") } as AppEvent];
+    const meta: ConvMeta = found ? await convMeta(found.path) : { title: null, cwd: live!.cwd, first: live!.firstText };
     const chosen = (await loadModelChoices(modelChoicesFile))[id];
     if (chosen && !live) {
       // Swap the trailing concrete-model event for the user's choice (same index, so delta cursors hold).
@@ -1030,12 +1330,25 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
     const sinceRaw = new URL(req.url).searchParams.get("since");
     const since = sinceRaw == null ? -1 : parseInt(sinceRaw, 10);
     const delta = !id.startsWith("codex-") && Number.isInteger(since) && since >= 0 && since <= events.length;
+    // A full snapshot of a running turn also carries its half-written blocks (read after the
+    // transcript, in the same tick as `seq`), so the client's items and stream cursor agree. A block
+    // the transcript already holds word for word is skipped. Not added to a delta: those must stay
+    // pure transcript events. `partial` tells the client its cursor is not a transcript cursor.
+    let partial: AppEvent[] = [];
+    // Codex persists each delta before broadcasting it. Only Claude keeps
+    // uncommitted text and held messages outside its transcript.
+    if (!delta && live instanceof Conversation && live.busy) {
+      const done = new Set(events.filter((e) => e.t === "text" || e.t === "thinking").slice(-20).map((e) => (e as { text: string }).text));
+      partial = [...live.openBlocks().filter((e) => !done.has((e as { text: string }).text)), ...live.heldEvents()];
+    }
     return jsonRes({
       sessionId: id, cwd: meta.cwd, title: meta.aiTitle || meta.title || meta.first,
-      events: delta ? events.slice(since) : events,
-      delta, evTotal: events.length,
+      events: delta ? events.slice(since) : partial.length ? [...events, ...partial] : events,
+      delta, evTotal: events.length, partial: partial.length > 0 || !found, // no transcript: not a transcript cursor either
       live: !!live, busy: !!live?.busy, pendingAsks: live?.listPendingAsks() || [],
-      epoch: live?.epoch ?? null, seq: live?.seq ?? -1, phase: live?.phase ?? "idle", model: live?.model ?? chosen ?? meta.model ?? null,
+      epoch: live?.epoch ?? null, seq: live?.seq ?? -1, phase: live?.phase ?? "idle", model: live?.turnModel ?? live?.model ?? chosen ?? meta.model ?? lastModelEvent(events),
+      modelChoice: live?.model ?? chosen ?? meta.model ?? null, plan: live?.plan ?? null,
+      planChoice: usablePlan(live?.planChoice ?? planChoices[id] ?? readPlan()),
     }, ctx, req);
   }
 
@@ -1047,13 +1360,21 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
     if (b.agentDepth != null && (!Number.isInteger(b.agentDepth) || b.agentDepth < 0 || b.agentDepth > 3)) return jsonRes({ error: "Agent depth must be between 0 and 3." }, ctx, req, 400);
     const dup = dedupSeen(b.cid); // a redelivery of an already-processed turn -> ack, do not send again
     if (dup) { tlog("dedup", { route: "start", conv: dup.id, cid: shortCid(b.cid) }); return jsonRes({ id: dup.id, deduped: true }, ctx, req); }
-    const text = b.voice ? decorateVoiceTurn(rawText) : rawText; // voice mode -> append the brief/TTS directive
+    const text = b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText; // voice mode -> append the brief/TTS directive
+    // Only the browser sends human:true. Every other caller (restart-wake, the redeploy script,
+    // subscription-resume, ct-auto-update, any future script) is automated by default and renders
+    // as a grey notice, so a new sender can never show as the user (user-rows.ts).
+    const human = b.human === true;
     const resume: string | undefined = b.resume && /^[A-Za-z0-9-]{6,}$/.test(b.resume) ? b.resume : undefined;
-    let cwd: string = ctx.defaultCwd;
-    if (resume) { const found = findTranscript(ctx, resume); if (found) { const m = await convMeta(found.path); if (m.cwd) cwd = m.cwd; } }
-    if (typeof b.cwd === "string" && b.cwd.startsWith("/")) cwd = b.cwd;
+    // One process per session id: a session a terminal tab (or any other process) runs is never
+    // resumed in a second process here (session-lock.ts; 2026-11-21, session a336eb2d ran twice).
+    if (resume) {
+      const held = sessionHolders(resume);
+      if (held.length) { tlog("reject", { route: "start", conv: resume, cid: shortCid(b.cid), why: "held", pid: held[0].pid, entrypoint: held[0].entrypoint }); return jsonRes({ error: heldMessage(held[0]), code: "held", pid: held[0].pid }, ctx, req, 409); }
+    }
     const stored = resume ? findTranscript(ctx, resume) : null;
     const previous = stored ? await convMeta(stored.path) : null;
+    const cwd = startCwd({ resume: !!resume, transcriptCwd: previous?.cwd || null, clientCwd: b.cwd, defaultCwd: ctx.defaultCwd });
     let model: string | undefined = typeof b.model === "string" && b.model ? b.model : previous?.model || ctx.defaultModel;
     if (resume && !stored && !get(resume)) return jsonRes({ error: "Conversation not found" }, ctx, req, 404);
     if ((codexOff(ctx) && (isCodexModel(model) || resume?.startsWith("codex-"))) || (ctx.guest && resume?.startsWith("handoff-"))) return jsonRes({ error: "Codex is available only to the owner account." }, ctx, req, 403);
@@ -1062,12 +1383,16 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
     if (ctx.guest && model && GUEST_BLOCKED.test(model)) return jsonRes({ error: "This account cannot use Fable. Pick another model." }, ctx, req, 400);
     // if already live under this session id, just send into it
     const existing = resume ? get(resume) : undefined;
-    if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); existing.send(text, typeof b.cid === "string" ? b.cid : undefined); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
-    const conv = getOrCreate(resume || null, { cwd, model, resume, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile, settings: sessionSettingsFrom(b.settings, ctx) || previous?.settings, sharedTools: ctx.sharedTools, agentDepth: b.agentDepth || 0, parentSession: typeof b.parentSession === "string" ? (get(b.parentSession)?.id || b.parentSession) : undefined });
+    if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); enableFallback(existing, ctx); existing.setClientTz(b.tz); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
+    // The chat's plan: the sender's pick, else the plan this chat was last set to, else the selection.
+    const plan: string | undefined = typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined;
+    const conv = getOrCreate(resume || null, { cwd, model, plan, resume, spawnName: resume ? loadSpawned(ctx)[resume] : undefined, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile, settings: sessionSettingsFrom(b.settings, ctx) || previous?.settings, sharedTools: ctx.sharedTools, agentDepth: b.agentDepth || 0, parentSession: typeof b.parentSession === "string" ? (get(b.parentSession)?.id || b.parentSession) : undefined });
     tlog("accept", { route: "start", conv: conv.id, cid: shortCid(b.cid), chars: text.length, mode: resume ? "resume" : "new" });
+    enableFallback(conv, ctx);
     conv.setClientTz(b.tz);
-    void conv.run(text, typeof b.cid === "string" ? b.cid : undefined);
+    void conv.run(text, typeof b.cid === "string" ? b.cid : undefined, human);
     dedupRecord(b.cid, conv.id);
+    if (!resume) notifyListChanged(); // a new chat exists from this moment, on every screen
     return jsonRes({ id: conv.id, cwd, model: model || null, epoch: conv.epoch }, ctx, req);
   }
 
@@ -1117,10 +1442,15 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
     if (!conv) return jsonRes({ error: "no live conversation for id (start or resume it first)" }, ctx, req, 409);
     const rawText = String(b.text ?? "").trim();
     if (!rawText) return jsonRes({ error: "empty message" }, ctx, req, 400);
+    // A connected plan never draws on the shared ration. Shared: the weekly track, and the Fable track for a Fable model.
+    const tracks = usablePlan(conv.planChoice) !== "shared" ? null : readRation()?.tracks;
+    if (tracks?.weekly?.active && tracks.weekly.spent) return jsonRes({ error: rationLine(tracks.weekly) }, ctx, req, 429);
+    if (/fable/i.test(conv.model ?? "") && tracks?.fable?.active && tracks.fable.spent) return jsonRes({ error: rationLine(tracks.fable, "Fable ration") }, ctx, req, 429);
     if (dedupSeen(b.cid)) { tlog("dedup", { route: "send", conv: conv.id, cid: shortCid(b.cid) }); return jsonRes({ ok: true, id: conv.id, deduped: true }, ctx, req); } // redelivery -> ack, don't re-send
     tlog("accept", { route: "send", conv: conv.id, cid: shortCid(b.cid), chars: rawText.length });
+    enableFallback(conv, ctx);
     conv.setClientTz(b.tz);
-    conv.send(b.voice ? decorateVoiceTurn(rawText) : rawText, typeof b.cid === "string" ? b.cid : undefined); // voice mode -> append the brief/TTS directive
+    conv.send(b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText, typeof b.cid === "string" ? b.cid : undefined, b.human === true); // voice mode -> append the brief/TTS directive
     dedupRecord(b.cid, conv.id);
     return jsonRes({ ok: true, id: conv.id }, ctx, req);
   }
@@ -1144,9 +1474,14 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
     if (!points) { tlog("reject", { route: "edit", conv: id, uuid, why: "no such message" }); return jsonRes({ error: "message not found" }, ctx, req, 404); }
     const meta = await convMeta(found.path);
     let conv = get(id);
+    if (!conv) { // booting it for the rewind would resume the id next to the process that runs it
+      const held = sessionHolders(id);
+      if (held.length) { tlog("reject", { route: "edit", conv: id, why: "held", pid: held[0].pid, entrypoint: held[0].entrypoint }); return jsonRes({ error: heldMessage(held[0]), code: "held", pid: held[0].pid }, ctx, req, 409); }
+    }
     if (!conv) { conv = getOrCreate(id, { cwd: meta.cwd || ctx.defaultCwd, model: b.model || undefined, resume: id, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile, sharedTools: ctx.sharedTools }); await conv.bootForRewind(); }
-    const text = b.voice ? decorateVoiceTurn(rawText) : rawText;
+    const text = b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText;
     tlog("accept", { route: "edit", conv: conv.id, cid: shortCid(b.cid), chars: text.length, uuid });
+    enableFallback(conv, ctx);
     conv.setClientTz(b.tz);
     const rewind = await conv.editTurn(points.forkAtUuid, points.rewindToUuid, text, typeof b.cid === "string" ? b.cid : undefined);
     dedupRecord(b.cid, conv.id);
@@ -1159,6 +1494,7 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
   // to send leaves no trace. Instead the live session is stopped and the transcript is cut right
   // after the last entry the kept history ends on. The cut tail is kept under DELETED_DIR.
   if (req.method === "POST" && path === "/app/api/delete-from") {
+    if (ctx.noDelete) return jsonRes({ error: "Deleting chats is turned off on this account." }, ctx, req, 403);
     let b: any = {}; try { b = await req.json(); } catch {}
     const id = String(b.id || "");
     const uuid = String(b.uuid || "");
@@ -1195,6 +1531,7 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
     // tail=1: reconnecting to a live conversation already rebuilt from transcript + pending
     // asks -> stream only future events so the current turn isn't rendered twice.
     const tail = new URL(req.url).searchParams.get("tail") === "1";
+    enableFallback(conv, ctx);
     return sseStream(conv, ctx, req, tail);
   }
 
@@ -1507,16 +1844,50 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
     if (!(await f.exists())) {
       const tries: string[] = [];
       try { const dec = decodeURIComponent(relPath); if (dec !== relPath) tries.push(resolve(dec.startsWith("/") ? dec : join(base, dec))); } catch { /* malformed escape */ }
-      const t = !relPath.startsWith("/") && findTranscript(ctx, conv?.id || id);
+      // A link can carry a URL fragment ("slides.pdf#page=20"); the file is the part before it.
+      const noFrag = relPath.replace(/(\.[A-Za-z0-9]+)#[^/]*$/, "$1");
+      if (noFrag !== relPath) tries.push(resolve(noFrag.startsWith("/") ? noFrag : join(base, noFrag)));
+      const t = findTranscript(ctx, conv?.id || id);
+      const dirs = new Set<string>();
       if (t) {
-        const dirs = new Set<string>();
-        for (const line of (await Bun.file(t.path).text()).split("\n").reverse()) { const m = /"cwd":"([^"]+)"/.exec(line); if (m) dirs.add(m[1]); }
-        for (const d of dirs) tries.push(resolve(join(d, relPath)));
+        for (const line of (await Bun.file(t.path).text()).split("\n").reverse()) { const m = /"cwd":"(?:file:\/\/)?([^"]+)"/.exec(line); if (m) dirs.add(m[1]); }
+        if (!relPath.startsWith("/")) for (const d of dirs) { tries.push(resolve(join(d, relPath))); if (noFrag !== relPath) tries.push(resolve(join(d, noFrag))); }
       }
       let hit = "";
       for (const c of tries) {
         const ok = (root: string) => c === root || c.startsWith(root.replace(/\/+$/, "") + "/");
         if ((ok(base) || ctx.downloadRoots.some(ok)) && (await Bun.file(c).exists())) { hit = c; break; }
+      }
+      // Still nothing: the file exists but not where the link says (written from a folder the
+      // transcript never recorded, or moved since). Search the folders the chat worked in, then its
+      // cwd, for the linked path as a suffix and then for the bare name. Only a single match in a
+      // folder counts, so an ambiguous name such as preview.png is never answered with a guess.
+      if (!hit) {
+        const okRoot = (c: string) => [base as string, ...ctx.downloadRoots].some((root) => c === root || c.startsWith(root.replace(/\/+$/, "") + "/"));
+        const clean = noFrag.replace(/^~?\/+/, "").split("/").filter((x) => x && x !== "." && x !== "..").join("/");
+        const wants = [...new Set([clean, clean.split("/").pop() || ""])].filter(Boolean);
+        const index = new Map<string, string[]>(); // scope -> every file path under it (capped)
+        const walk = (top: string): string[] => {
+          const out: string[] = []; const queue = [top]; let seen = 0;
+          while (queue.length && seen < 3000) {
+            const dir = queue.shift() as string; seen++;
+            let entries: import("fs").Dirent[];
+            try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+            for (const e of entries) {
+              if (e.name.startsWith(".") || e.name === "node_modules") continue;
+              if (e.isDirectory()) queue.push(join(dir, e.name)); else out.push(join(dir, e.name));
+            }
+          }
+          return out;
+        };
+        search: for (const want of wants) {
+          for (const scope of [...dirs, base as string]) {
+            if (!okRoot(scope)) continue;
+            if (!index.has(scope)) index.set(scope, walk(scope));
+            const found = (index.get(scope) as string[]).filter((p) => p.endsWith("/" + want));
+            if (found.length === 1) { hit = found[0]; break search; }
+          }
+        }
       }
       if (!hit) return jsonRes({ error: "not found" }, ctx, req, 404);
       target = hit; f = Bun.file(target);

@@ -6,3 +6,6 @@ node_modules/
 *.db
 *.db-wal
 *.db-shm
+phone/speaker/.venv/
+__pycache__/
+.tmp-renew-*

@@ -1,7 +1,7 @@
 // board.tsx: the team to-do board (FTC accounts, config appBoard). A list the whole team shares:
 // anyone can add, edit, claim, finish or delete a task, and the team's Claude chats change the same
 // list through the `team-todo` command (board.ts). The desktop shows it as the "Team To-Do" window,
-// opened on every load; on a phone it is a strip under the top bar that opens a full-screen sheet.
+// opened from the taskbar; on a phone it is a strip under the top bar that opens a full-screen sheet.
 //
 // One PIN login is shared by the whole team, so the server cannot tell people apart. Each browser
 // asks for a first name once and keeps it in localStorage; that name is what claims and edits carry.
@@ -294,13 +294,6 @@ export function BoardStrip() {
   const { board: b } = useBoard();
   const [open, setOpen] = useState(false);
   const c = boardCounts(b);
-  // Open the sheet once per day on first load, so the list is seen before the chat.
-  const shown = useRef(false);
-  useEffect(() => {
-    if (shown.current || !b) return;
-    shown.current = true;
-    try { if (localStorage.getItem("ct-board-autoshow") !== today() && c.open) { localStorage.setItem("ct-board-autoshow", today()); setOpen(true); } } catch { /* */ }
-  }, [b]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <>
       <button type="button" className={"tb-strip" + (c.fresh ? " tb-strip-fresh" : "")} onClick={() => setOpen(true)}>

@@ -1,0 +1,8 @@
+[Unit]
+Description=Pick up new chat files each minute
+[Timer]
+OnActiveSec=5s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target

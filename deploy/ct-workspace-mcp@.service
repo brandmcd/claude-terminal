@@ -1,0 +1,16 @@
+# One shared workspace-mcp per Google account for every chat (see shared-workspace-mcp.ts).
+# Install: cp to /etc/systemd/system/, then systemctl enable --now ct-workspace-mcp@<stored server name>
+[Unit]
+Description=claude-terminal shared workspace-mcp (%i)
+After=network.target
+
+[Service]
+User=ctuser
+Environment=PATH=/home/ctuser/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/srv/claude-terminal/bin/workspace-mcp-shared %i
+Restart=on-failure
+RestartSec=5
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

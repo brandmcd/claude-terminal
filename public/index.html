@@ -174,7 +174,6 @@
   .codex-activity table { width:100%; max-width:420px; border-collapse:collapse; margin-top:8px; font-variant-numeric:tabular-nums; }
   .codex-activity th, .codex-activity td { padding:4px 0; text-align:left; border-bottom:1px solid var(--line); }
   .codex-activity th:last-child, .codex-activity td:last-child { text-align:right; }
-  .codex-usage .track span em { background:#398a7d !important; }
   .err { background:var(--card); border:1px solid var(--danger); border-radius:14px; padding:16px; color:var(--danger); }
 
   /* Theme toggle. One small button, cycles device -> light -> dark -> device and
@@ -684,11 +683,11 @@ function renderCodexUsage(){
     note.textContent = d.error || (d.authenticated === false ? "Codex isn't signed in on this server." : "Codex usage is unavailable.");
     return;
   }
-  note.textContent = (d.subscription ? "OpenAI " + d.subscription + " subscription. " : "OpenAI subscription. ") + "Limits are separate from Claude usage.";
+  note.textContent = (d.subscription ? "OpenAI " + d.subscription + " subscription. " : "OpenAI subscription. ") + "Limits are separate from Claude usage. Account splits estimate each person’s share of locally recorded, model-weighted output in each window.";
   const windows = d.fiveHour || d.sevenDay
     ? [{label:"Session (5h)",win:d.fiveHour,seconds:5*3600},{label:"Weekly (7d)",win:d.sevenDay,seconds:7*86400}].filter(w => w.win)
     : (Array.isArray(d.windows) ? d.windows : []).map(w => ({label:w.label || "Usage limit",win:w,seconds:0}));
-  util.innerHTML = windows.map(w => subCell(usageEscape(w.label), {utilization:w.win.utilization,resets_at:w.win.resetsAt}, w.seconds)).join("");
+  util.innerHTML = windows.map(w => subCell(usageEscape(w.label), {utilization:w.win.utilization,resets_at:w.win.resetsAt,by_user:w.win.by_user}, w.seconds)).join("");
   if(!windows.length) note.textContent += " No rate-limit windows were reported.";
   if(d.fetchedAt){
     const time = new Date(d.fetchedAt);

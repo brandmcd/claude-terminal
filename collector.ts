@@ -11,8 +11,9 @@
 import { openSync, fstatSync, readSync, closeSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { openDb } from "./db.ts";
-import { hourKey, trackedUsers as listUsers, userTranscripts, recordLogin, accountRouter } from "./transcripts.ts";
+import { hourKey, trackedUsers as listUsers, userTranscripts, recordLogin, accountRouter, planRouter, turnClock } from "./transcripts.ts";
 import { sampleCodexUsage } from "./codex-collector.ts";
+import { backfillHourlyPlan, BACKFILL_MARKER } from "./plan-backfill.ts";
 import { sampleModelUsage } from "./model-collector.ts";
 import { sampleCloudCost } from "./cost-collector.ts";
 import { sampleExternalPeers } from "./external-collector.ts";
@@ -36,6 +37,7 @@ const trackedUsers = listUsers(cfg);
 const db = openDb(DB_PATH);
 recordLogin(cfg, db as any);
 const routeOf = accountRouter(cfg, db as any);
+const planOf = planRouter(cfg, db as any);
 // Start of the first period on an unbilled account: a work row's session count is the number of
 // the user's box-login transcripts written since then.
 const firstUnbilled = (db.query("SELECT MIN(since_ms) AS t FROM login_periods WHERE email != ?").get(cfg.boxLogin?.billedEmail ?? "") as any)?.t ?? null;
@@ -49,6 +51,10 @@ const upHour = db.prepare(
      total = total + excluded.total, output = output + excluded.output,
      input = input + excluded.input, cache_creation = cache_creation + excluded.cache_creation,
      cache_read = cache_read + excluded.cache_read`,
+);
+const upPlanHour = db.prepare(
+  `INSERT INTO hourly_plan (user, plan, hour_utc, total, output) VALUES (?, ?, ?, ?, ?)
+   ON CONFLICT(user, plan, hour_utc) DO UPDATE SET total = total + excluded.total, output = output + excluded.output`,
 );
 const upCum = db.prepare(
   `INSERT INTO cumulative (user, input, output, cache_creation, cache_read, total) VALUES (?, ?, ?, ?, ?, ?)
@@ -82,6 +88,7 @@ function collectUser(user: string): void {
   const accs = new Map<string, Acc>();
   accFor(accs, user); // the user's own row always gets its meta refreshed
   const offsetUpdates = new Map<string, number>();
+  const planHours = new Map<string, { total: number; output: number }>(); // plan \t hour
 
   // One flat list per user: every project dir walked, other tracked users' nested dirs
   // removed. See transcripts.ts.
@@ -111,6 +118,7 @@ function collectUser(user: string): void {
       const lastNl = buf.lastIndexOf(0x0a);
       if (lastNl === -1) continue;
       const consumed = buf.subarray(0, lastNl + 1);
+      const clock = turnClock(fd, start);
       for (const raw of consumed.toString("utf8").split("\n")) {
         if (!raw.trim()) continue;
         let rec: any;
@@ -119,19 +127,25 @@ function collectUser(user: string): void {
         } catch {
           continue;
         }
+        const at = clock.at(rec); // every record, so prompts move the turn start
         const usage = rec.message?.usage;
         if (!usage || typeof usage !== "object") continue;
-        const acc = accFor(accs, routeOf(user, f, rec.timestamp || ""));
+        const acc = accFor(accs, routeOf(user, f, rec.timestamp || "", at));
         const hk = hourKey(rec.timestamp || "");
         const b = acc.hours.get(hk) || { total: 0, output: 0, input: 0, cache_creation: 0, cache_read: 0 };
-        let lineTotal = 0;
+        let lineTotal = 0, recOut = 0;
         for (const [name, src] of Object.entries(TOKEN_KEYS)) {
           const v = usage[src];
           if (typeof v !== "number") continue;
           (acc.cum as any)[name] += v;
           lineTotal += v;
           b[name] += v;   // every category, not just output, so the hour can be split
+          if (name === "output") recOut += v;
         }
+        const pk = planOf(user, f, rec.timestamp || "", at) + "\t" + hk;
+        const ph = planHours.get(pk) || { total: 0, output: 0 };
+        ph.total += lineTotal; ph.output += recOut;
+        planHours.set(pk, ph);
         acc.cum.total += lineTotal;
         b.total += lineTotal;
         acc.hours.set(hk, b);
@@ -160,6 +174,7 @@ function collectUser(user: string): void {
       const n = key === user ? sessions : workSessions();
       if (key === user || a.changed) setMeta.run(key, n, JSON.stringify([...a.models].sort()), a.changed ? nowIso : null);
     }
+    for (const [k, b] of planHours) { const [plan, hk] = k.split("\t"); if (b.total || b.output) upPlanHour.run(user, plan, hk, b.total, b.output); }
     for (const [p, off] of offsetUpdates) setOffset.run(user, p, off);
   });
   tx();
@@ -171,6 +186,13 @@ for (const user of trackedUsers) {
   } catch (e) {
     console.error(`collect ${user} failed:`, e);
   }
+}
+// One-time rebuild of the last 9 days of hourly_plan from the transcripts (rows written before the
+// table existed), run here because guest transcripts are readable only by this process.
+try {
+  if (!db.query("SELECT 1 FROM meta WHERE user = ?").get(BACKFILL_MARKER)) console.log("hourly_plan backfill rows:", backfillHourlyPlan(cfg, db as any, 9));
+} catch (e) {
+  console.error("hourly_plan backfill failed:", e);
 }
 db.close();
 

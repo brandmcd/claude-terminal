@@ -46,6 +46,16 @@ test('chunk retries preserve bytes and retrying the final response returns the s
   expect(b.path).toBe(a.path); expect(await Bun.file(a.path).text()).toBe('abcdef');
   expect((await upload('gap','gap.txt',{uploadId:crypto.randomUUID(),offset:'3'})).status).toBe(409);
 });
+test('a link with a fragment, a wrong folder or a moved file still finds the file',async()=>{
+  mkdirSync(join(cwd,'deep','figs'),{recursive:true}); mkdirSync(join(cwd,'a')); mkdirSync(join(cwd,'b'));
+  writeFileSync(join(cwd,'deep','figs','plot one.pdf'),'plot'); writeFileSync(join(cwd,'a','same.png'),'1'); writeFileSync(join(cwd,'b','same.png'),'2');
+  const get=(p:string)=>call(`/app/api/download?id=fixture-204&path=${encodeURIComponent(p)}`);
+  for (const p of [join(cwd,'deep','figs','plot one.pdf')+'#page=3','figs/plot one.pdf','plot one.pdf',join(cwd,'old','plot one.pdf')]) {
+    const r=await get(p); expect(r.status).toBe(200); expect(await r.text()).toBe('plot');
+  }
+  expect((await get('same.png')).status).toBe(404); // two candidates: no guess
+  expect((await get('missing.pdf')).status).toBe(404);
+});
 test('downloads still reject paths outside allowed roots',async()=>{
   expect((await call('/app/api/download?path=/etc/passwd')).status).toBe(403);
 });

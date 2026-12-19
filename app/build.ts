@@ -28,18 +28,28 @@ mkdirSync(join(ASSETS, "katex", "fonts"), { recursive: true });
 cpSync(join(KATEX, "katex.min.css"), join(ASSETS, "katex", "katex.min.css"));
 cpSync(join(KATEX, "fonts"), join(ASSETS, "katex", "fonts"), { recursive: true });
 
+// The chat reader and Album share a versioned PDF.js module and worker.
+const pdfDist = join(APP, "..", "node_modules", "pdfjs-dist");
+const pdfAssets = join(ASSETS, "album-pdf-5.4.624");
+mkdirSync(pdfAssets, { recursive: true });
+cpSync(join(pdfDist, "build", "pdf.min.mjs"), join(pdfAssets, "pdf.js"));
+cpSync(join(pdfDist, "build", "pdf.worker.min.mjs"), join(pdfAssets, "worker.js"));
+cpSync(join(pdfDist, "LICENSE"), join(pdfAssets, "LICENSE"));
+
 const res = await Bun.build({
   entrypoints: [join(APP, "main.tsx")],
   outdir: ASSETS,
   minify: true,
   target: "browser",
+  external: ["/app/assets/album-pdf-5.4.624/pdf.js"],
   naming: "[name]-[hash].[ext]",
+  splitting: true, // wrapped.tsx loads on demand, as its own chunk
 });
 if (!res.success) {
   for (const l of res.logs) console.error(l);
   process.exit(1);
 }
-const jsOut = res.outputs.find((o) => o.path.endsWith(".js"));
+const jsOut = res.outputs.find((o) => o.kind === "entry-point" && o.path.endsWith(".js"));
 if (!jsOut) {
   console.error("build produced no .js output");
   process.exit(1);

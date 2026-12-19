@@ -150,6 +150,7 @@ async def transcribe(file: UploadFile = File(...), language: str = Form("en")):
 # Three things here exist because they were measured, not assumed. See the notes on each: the vocab
 # prompt is gone, the temperature fallback is gone, and near-silent buffers are never decoded at all.
 import re
+import tempfile
 import threading
 import wave
 import zlib

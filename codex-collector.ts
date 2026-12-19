@@ -1,6 +1,6 @@
 // Codex rollouts use cumulative counters. Persist the cursor AND counters atomically
 // with the aggregates so duplicate token_count notifications and retries cannot add twice.
-import { readFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from './db.ts';
@@ -26,23 +26,58 @@ export async function sampleCodexUsage(configPath: string) {
       ON CONFLICT(user,minute_utc,model) DO UPDATE SET input=input+excluded.input,output=output+excluded.output,
       cache_creation=cache_creation+excluded.cache_creation,cache_read=cache_read+excluded.cache_read,total=total+excluded.total`);
     for (const path of [...walkJsonl(join(root,'sessions')), ...walkJsonl(join(root,'archived_sessions'))]) {
-      const bytes = readFileSync(path);
-      const end = bytes.lastIndexOf(10) + 1;
-      if (!end) continue;
-      let header: any;
-      try { header = JSON.parse(bytes.subarray(0, bytes.indexOf(10)).toString()); } catch { continue; }
-      const id = header.type === 'session_meta' && header.payload?.id;
-      if (!id) continue;
+      // Standard rollout names end in the session UUID. Only use this hint
+      // to skip consumed files. Verify the header before recording any usage.
+      const hint = /\/rollout-[^/]+-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.jsonl$/i.exec(path)?.[1];
+      let fd: number;
+      try {
+        if (hint && statSync(path).size <= (get.get(cfg.owner,hint) as any)?.offset) continue;
+        fd = openSync(path, 'r');
+      } catch (e: any) {
+        if (e.code === 'ENOENT') continue; // archived during enumeration
+        throw e;
+      }
+      let id: string, start: number, end: number, bytes: Buffer;
+      try {
+        const size = fstatSync(fd).size;
+        const read = (from: number, header = false) => {
+          const origin = from;
+          const chunks: Buffer[] = [];
+          while (from < size) {
+            const buf = Buffer.allocUnsafe(Math.min(size - from, header ? 8192 : 262144));
+            const n = readSync(fd, buf, 0, buf.length, from);
+            if (!n) break;
+            const chunk = buf.subarray(0,n);
+            chunks.push(chunk);
+            from += n;
+            // Bound each pass over a backlog, allowing a single large record.
+            if (chunk.includes(10) && (header || from - origin >= 2 * 1024 * 1024)) break;
+          }
+          return Buffer.concat(chunks);
+        };
+        const first = read(0,true);
+        const newline = first.indexOf(10);
+        if (newline < 0) continue;
+        let header: any;
+        try { header = JSON.parse(first.subarray(0,newline).toString()); } catch { continue; }
+        id = header.type === 'session_meta' && header.payload?.id;
+        if (!id) continue;
+        start = (get.get(cfg.owner,id) as any)?.offset ?? 0;
+        if (start >= size) continue;
+        bytes = read(start);
+        end = start + bytes.lastIndexOf(10) + 1;
+        if (end === start) continue;
+      } finally { closeSync(fd); }
       // Session id survives archival/rename. Forked transcripts may repeat history;
       // cumulative high-water counters prevent repeated snapshots within a session.
       db.transaction(() => {
         const state: any = get.get(cfg.owner,id);
-        if (state && end <= state.offset) return;
+        if ((state?.offset ?? 0) !== start) return; // another collector advanced
         let counters = state ? JSON.parse(state.counters) : {};
         let model = state?.model || 'unknown';
         const models = new Set<string>();
         let last: string | null = null;
-        for (const line of bytes.subarray(state?.offset || 0,end).toString().split('\n')) {
+        for (const line of bytes.subarray(0,end-start).toString().split('\n')) {
           let r: any; try { r=JSON.parse(line); } catch { continue; }
           if (r.type === 'turn_context' && r.payload?.model) model=r.payload.model;
           if (r.type !== 'event_msg' || r.payload?.type !== 'token_count') continue;

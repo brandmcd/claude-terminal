@@ -1,3 +1,5 @@
+import { mountPdf } from "./pdf-reader.js";
+import { localPath, localMarkdown } from "./file-links";
 // artifacts.tsx — a self-contained "artifacts" module for the /app chat surface, giving the
 // assistant message the same treatment claude.ai does: plain markdown stays inline, fenced code
 // gets a syntax-highlighted card with copy, and anything renderable (HTML, SVG, a React/JSX/TSX
@@ -12,7 +14,7 @@
 // SECURITY: preview iframes get sandbox="allow-scripts" and NEVER allow-same-origin, so artifact
 // code cannot reach the parent origin, its cookies, or localStorage. The parent-side markdown path
 // is unchanged from main.tsx (marked + the same local-ref rewrite), so it is no less safe than today.
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { marked, Marked } from "marked";
 import { extractMath } from "./mathrender";
 import hljs from "highlight.js/lib/common";
@@ -43,6 +45,8 @@ export interface Artifact {
   // the viewer shows it. "text" has the contents in code; "blob" is fetched by the viewer itself.
   url?: string;
   fileType?: "image" | "media" | "text" | "blob";
+  fileError?: string;
+  frag?: string; // URL fragment the link carried ("page=20"), passed on to the framed PDF
 }
 
 export type Segment =
@@ -187,6 +191,13 @@ export function downloadUrl(convId: string | null | undefined, path: string, v?:
   return `/app/api/download?id=${encodeURIComponent(convId || "")}&path=${encodeURIComponent(path)}${v != null && v !== "" ? `&v=${encodeURIComponent(String(v))}` : ""}`;
 }
 
+// Split a URL fragment off a local file link: "slides.pdf#page=20" names the file slides.pdf. Only a
+// "#" that follows a file extension counts, so a "#" inside a file or folder name is left alone.
+export function splitFrag(path: string): [string, string] {
+  const m = /^(.*\.[A-Za-z0-9]+)#([^/]*)$/.exec(path);
+  return m ? [m[1], m[2]] : [path, ""];
+}
+
 // True when an href points at a local file Claude produced (not a remote/anchor/data URL).
 export function isLocalFileHref(href: string): boolean {
   return !/^(https?:|mailto:|tel:|#|data:|blob:|\/app\/api\/)/i.test(href);
@@ -204,9 +215,9 @@ export function isMarkdownHref(href: string): boolean {
 function rewriteLocalRefs(html: string, convId: string | null, v?: string | number, baseDir?: string | null): string {
   // marked percent-encodes a destination, and a note name is usually "Two Words.md"; the download
   // route wants the real path, so undo that before resolving.
-  const dec = (p: string) => { try { return decodeURIComponent(p); } catch { return p; } };
-  const abs = (p: string) => { const d = dec(p); return baseDir && !/^[~/]/.test(d) ? baseDir.replace(/\/+$/, "") + "/" + d : d; };
-  const dl = (p: string) => downloadUrl(convId, abs(p), v);
+
+  const abs = (p: string) => { const d = localPath(p); return baseDir && !/^[~/]/.test(d) ? baseDir.replace(/\/+$/, "") + "/" + d : d; };
+  const dl = (p: string) => downloadUrl(convId, splitFrag(abs(p))[0], v);
   return html
     .replace(/<img([^>]*?)\ssrc="([^"]+)"([^>]*)>/g, (m, pre, src, post) =>
       /^(https?:|data:|blob:|\/app\/api\/)/i.test(src) ? `<img${pre} src="${src}"${post} loading="lazy">` : `<img${pre} src="${dl(src)}"${post} loading="lazy">`)
@@ -272,13 +283,13 @@ export function FileCard({ href, name, size, onPreview, onOpen }: { href: string
 
 // Local files a reply links to ([name](path), not ![image](path) embeds and not web links), deduped
 // in order. Each gets a FileCard under the message; the inline link stays in the prose.
-const MD_LINK = /(^|[^!])\[([^\]\n]+)\]\(<?([^)\s>]+)>?(?:\s+"[^"]*")?\)/g;
+const MD_LINK = /(^|[^!])\[([^\]\n]+)\]\((?:<([^>\n]+)>|([^)\s>]+))(?:\s+"[^"]*")?\)/g;
 function localFileLinks(md: string): string[] {
   const out: string[] = [];
-  for (const m of md.matchAll(MD_LINK)) {
-    const href = m[3];
+  for (const m of localMarkdown(md).matchAll(MD_LINK)) {
+    const href = m[3] || m[4];
     if (/^(https?:|mailto:|tel:|#|data:|blob:|\/app\/api\/|\/\/)/i.test(href)) continue;
-    if (!/\.[A-Za-z0-9]{1,6}$/.test(href)) continue; // a file has an extension; skips bare dirs and anchors
+    if (!/\.[A-Za-z0-9]{1,8}$/.test(splitFrag(localPath(href))[0])) continue; // a file has an extension; skips bare dirs and anchors
     if (!out.includes(href)) out.push(href);
   }
   return out;
@@ -788,10 +799,12 @@ const FILE_IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|bmp|ico|heic)$/i;
 const MEDIA_EXT = /\.(mp4|mov|m4v|webm|mp3|m4a|wav|ogg|flac|aac)$/i;
 const TEXT_EXT = /\.(txt|log|csv|tsv|json|jsonl|ya?ml|toml|ini|cfg|conf|env|xml|tex|bib|rst|py|ts|tsx|js|jsx|mjs|cjs|sh|bash|zsh|c|h|cc|cpp|hpp|rs|go|java|kt|swift|rb|lua|sql|css|scss|diff|patch|urdf|xacro|launch|srt|vtt)$/i;
 const MAX_TEXT = 1_000_000;
-async function openFile(path: string, convId: string | null, open: (a: Artifact) => void): Promise<void> {
+async function openFile(full: string, convId: string | null, open: (a: Artifact) => void): Promise<void> {
+  const [path, frag] = splitFrag(full);
+  if (isMarkdownHref(path)) return openNote(path, convId, open);
   const name = path.split("/").pop() || "file";
   const url = downloadUrl(convId, path);
-  const base: Artifact = { id: `file-${shortHash(path)}`, kind: "file", lang: "", code: "", title: name, convId, url };
+  const base: Artifact = { id: `file-${shortHash(full)}`, kind: "file", lang: "", code: "", title: name, convId, url, frag };
   if (FILE_IMAGE_EXT.test(name)) return open({ ...base, fileType: "image" });
   if (MEDIA_EXT.test(name)) return open({ ...base, fileType: "media" });
   const ext = (name.match(/\.([A-Za-z0-9]+)$/)?.[1] || "").toLowerCase();
@@ -803,7 +816,7 @@ async function openFile(path: string, convId: string | null, open: (a: Artifact)
     if (!r.ok) throw new Error(r.status === 404 ? "File not found" : `HTTP ${r.status}`);
     code = await r.text();
   } catch (e: unknown) {
-    return open({ ...base, fileType: "text", code: `${e instanceof Error ? e.message : String(e)}: ${path}` });
+    return open({ ...base, fileType: "text", fileError: e instanceof Error ? e.message : String(e) });
   }
   if (asText !== "text") return open({ ...base, kind: asText, lang: asText, code });
   if (code.length > MAX_TEXT) code = code.slice(0, MAX_TEXT) + `\n\n[cut at ${MAX_TEXT.toLocaleString()} characters; download for the full file]`;
@@ -819,57 +832,109 @@ export function openLocalPath(path: string, convId: string | null, open: (a: Art
 // The body of a "file" artifact. PDFs and unknown types are fetched as a blob and framed from a
 // blob URL, because the download route sends them as attachments and a framed attachment would
 // download instead of display.
+function FileProblem({name,error}:{name:string;error:string}) {
+  const [matches,setMatches]=useState<string[]>([]);
+  useEffect(()=>{
+    let live=true;
+    fetch(downloadUrl(null,"~/.local/state/file-album/files.json"),{cache:"no-cache"})
+      .then(r=>r.ok?r.json():[]).then((rows:string[][])=>{
+        if(live)setMatches(rows.map(row=>row[0]).filter(path=>path.split("/").pop()?.toLowerCase()===name.toLowerCase()).slice(0,6));
+      }).catch(()=>{});
+    return ()=>{live=false};
+  },[name]);
+  return <div className="ct-av-error"><b>{name}</b><pre>{error}</pre>
+    {matches.length>0&&<><p>Same name in the File Album</p>{matches.map(path=><button key={path} className="ct-file-match" onClick={()=>window.dispatchEvent(new CustomEvent("ct-find-file",{detail:path}))}>{path}</button>)}</>}
+    <button className="ct-av-btn" onClick={()=>window.dispatchEvent(new CustomEvent("ct-find-file",{detail:name}))}>Find in File Album</button></div>;
+}
+function PdfPreview({src,frag,name}:{src:Blob|string;frag?:string;name:string}) {
+  const ref=useRef<HTMLDivElement>(null);
+  const [failed,setFailed]=useState(false);
+  useEffect(()=>{
+    const el=ref.current!;
+    const fail=()=>setFailed(true);
+    el.addEventListener("pdf-error",fail);
+    const stop=mountPdf(el,src,frag);
+    return ()=>{el.removeEventListener("pdf-error",fail);stop()};
+  },[src,frag]);
+  return failed ? <FileProblem name={name} error="Cannot display this PDF. Check the file or download a copy."/> : <div ref={ref}/>;
+}
 function FileBody({ artifact }: { artifact: Artifact }) {
-  const [blob, setBlob] = useState<{ url: string; type: string } | null>(null);
+  const [blob, setBlob] = useState<{ url: string; type: string; data: Blob } | null>(null);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
     setBlob(null); setErr(null);
     if (artifact.fileType !== "blob" || !artifact.url) return;
     let live = true, made = "";
-    fetch(artifact.url, { cache: "no-cache" })
+    const controller=new AbortController();
+    fetch(artifact.url, { cache: "no-cache", signal:controller.signal })
       .then(async (r) => {
         if (!r.ok) throw new Error(r.status === 404 ? "File not found" : `HTTP ${r.status}`);
         const b = await r.blob();
         if (!live) return;
         made = URL.createObjectURL(b);
-        setBlob({ url: made, type: b.type || "" });
+        setBlob({ url: made, data: b, type: b.type || "" });
       })
       .catch((e: unknown) => { if (live) setErr(e instanceof Error ? e.message : String(e)); });
-    return () => { live = false; if (made) URL.revokeObjectURL(made); };
+    return () => { live = false; controller.abort(); if (made) URL.revokeObjectURL(made); };
   }, [artifact.url, artifact.fileType]);
 
-  if (artifact.fileType === "image") return <div className="ct-av-file ct-av-file-img"><img src={artifact.url} alt={artifact.title} /></div>;
+  if (err || artifact.fileError) return <FileProblem name={artifact.title} error={err || artifact.fileError!} />;
+  if (artifact.fileType === "image") return <div className="ct-av-file ct-av-file-img"><img onError={()=>setErr("Image unavailable")} src={artifact.url} alt={artifact.title} /></div>;
   if (artifact.fileType === "media") {
     return <div className="ct-av-file ct-av-file-img">{/\.(mp3|m4a|wav|ogg|flac|aac)$/i.test(artifact.title) ? <audio controls src={artifact.url} /> : <video controls playsInline src={artifact.url} />}</div>;
   }
   if (artifact.fileType === "text") return <div className="ct-av-source"><CodeBlock code={artifact.code} lang={artifact.lang || undefined} /></div>;
-  if (err) return <div className="ct-av-error"><b>Could not open this file</b><pre>{err}</pre></div>;
+
   if (!blob) return <div className="ct-av-loading"><span className="ct-av-spin" />Loading…</div>;
-  if (/^(application\/pdf|text\/|image\/)/.test(blob.type)) return <iframe className="ct-av-frame ct-av-file-frame" title={artifact.title} src={blob.url} />;
+  if (blob.type === "application/pdf" || /\.pdf$/i.test(artifact.title)) return <PdfPreview src={blob.data} frag={artifact.frag} name={artifact.title}/>;
+  if (/^(text\/|image\/)/.test(blob.type)) return <iframe className="ct-av-frame ct-av-file-frame" title={artifact.title} src={artifact.frag ? `${blob.url}#${artifact.frag}` : blob.url} />;
   return <div className="ct-av-error"><b>No preview for this file type</b><pre>Use the download button above to save {artifact.title}.</pre></div>;
 }
 
 // #region AssistantContent (drop-in replacement for main.tsx's <Assistant>)
-function Markdown({ text, convId, v, baseDir, variant, onOpenArtifact }: { text: string; convId: string | null; v?: string | number; baseDir?: string | null; variant?: "chat" | "note"; onOpenArtifact?: (a: Artifact) => void }) {
+function Markdown({ text, convId, v, baseDir, variant, onOpenArtifact, segment }: { segment?:number; text: string; convId: string | null; v?: string | number; baseDir?: string | null; variant?: "chat" | "note"; onOpenArtifact?: (a: Artifact) => void }) {
   const html = useMemo(() => {
     const { text: pre, restore } = extractMath(text || "");
-    const raw = variant === "note" ? renderNote(pre) : (marked.parse(pre) as string);
+    const raw = variant === "note" ? renderNote(pre) : (marked.parse(localMarkdown(pre)) as string);
     return rewriteLocalRefs(restore(raw), convId, v, baseDir);
   }, [text, convId, v, baseDir, variant]);
   // Tapping a .md link fetches the file and opens it in the artifact viewer (split panel on a wide
   // screen, full-screen sheet on a phone). Without this the link is a download, which on iOS leaves
   // the PWA. fetch() ignores the route's Content-Disposition, so no server change is needed to read.
   const onClick = useCallback((e: React.MouseEvent) => {
-    const a = (e.target as HTMLElement).closest?.("a[data-md], a[data-file]") as HTMLAnchorElement | null;
+    const a = (e.target as HTMLElement).closest?.('a[data-md], a[data-file], a[href^="/app/api/download?"]') as HTMLAnchorElement | null;
     if (!a) return;
     e.preventDefault(); // never navigate the PWA itself to the attachment response
     // No viewer to open into (the spawned-work transcript renderer mounts this without one): a new
     // tab is the old behaviour and keeps the chat where it is.
     if (!onOpenArtifact) { window.open(a.href, "_blank", "noopener"); return; }
     if (a.hasAttribute("data-md")) void openNote(a.getAttribute("data-md") || "", convId, onOpenArtifact);
-    else void openFile(a.getAttribute("data-file") || "", convId, onOpenArtifact);
+    else if(a.hasAttribute("data-file")) void openFile(a.getAttribute("data-file") || "", convId, onOpenArtifact);
+    else {
+      const url=new URL(a.href);
+      const path=url.searchParams.get("path");
+      if(path)openLocalPath(path+url.hash,url.searchParams.get("id")||convId,onOpenArtifact);
+    }
   }, [onOpenArtifact, convId]);
-  return <div className="md" onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />;
+  const block=useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(()=>{
+    if(variant==="note"||!html.includes("checkbox"))return;
+    const boxes=block.current?.querySelectorAll<HTMLInputElement>('li input[type="checkbox"][disabled]');
+    if(!boxes)return;
+    const cleanups:Array<()=>void>=[];
+    boxes.forEach((box,i)=>{
+      const label=box.closest("li")?.textContent?.trim()||"Checklist item";
+      const key="ct-check:"+shortHash(JSON.stringify([convId,v,segment,i,label]));
+      box.dataset.check=key;box.disabled=false;box.setAttribute("aria-label",label.slice(0,150));
+      box.title="Saved on this device";
+      try{const saved=localStorage.getItem(key);if(saved!==null)box.checked=saved==="1"}catch{}
+      const change=()=>{try{localStorage.setItem(key,box.checked?"1":"0")}catch{}};
+      box.addEventListener("change",change);
+      cleanups.push(()=>{box.removeEventListener("change",change);box.disabled=true});
+    });
+    return ()=>cleanups.forEach(fn=>fn());
+  });
+  return <div ref={block} className="md" onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
 // Renders a whole assistant message: markdown runs, code cards, artifact cards, and an image
@@ -878,41 +943,54 @@ function Markdown({ text, convId, v, baseDir, variant, onOpenArtifact }: { text:
 export function AssistantContent({ text, convId, onOpenArtifact, v }: { text: string; convId?: string | null; onOpenArtifact?: (a: Artifact) => void; v?: string | number }) {
   const segs = useMemo(() => parseAssistant(text), [text]);
   const cid = convId ?? null;
-  const [light, setLight] = useState<string | null>(null);
   const files = useMemo(() => localFileLinks(segs.filter((x) => x.type === "markdown").map((x: any) => x.text).join("\n")), [segs]);
 
   // Tap an inline image to open a lightbox (images already resolve via rewriteLocalRefs).
   const onImgClick = useCallback((e: React.MouseEvent) => {
     const t = e.target as HTMLElement;
-    if (t.tagName === "IMG") { const src = (t as HTMLImageElement).currentSrc || (t as HTMLImageElement).src; if (src) { e.preventDefault(); setLight(src); } }
+    if (t.tagName === "IMG") { const src = (t as HTMLImageElement).currentSrc || (t as HTMLImageElement).src; if (src) { e.preventDefault(); openLightbox(src); } }
   }, []);
 
   return (
     <div className="md-root" onClick={onImgClick}>
       {segs.map((s, i) => {
-        if (s.type === "markdown") return <Markdown key={i} text={s.text} convId={cid} v={v} onOpenArtifact={onOpenArtifact} />;
+        if (s.type === "markdown") return <Markdown key={i} segment={i} text={s.text} convId={cid} v={v} onOpenArtifact={onOpenArtifact} />;
         if (s.type === "code") return <CodeBlock key={i} code={s.code} lang={s.lang} />;
         return <ArtifactCard key={s.artifact.id} artifact={s.artifact} onOpen={(a) => onOpenArtifact?.(a)} />;
       })}
       {files.length > 0 && (
         <div className="ct-file-row">
           {files.map((f) => {
-            const p = (() => { try { return decodeURIComponent(f); } catch { return f; } })();
-            const open = onOpenArtifact ? () => openLocalPath(p, cid, onOpenArtifact) : undefined;
-            return <FileCard key={f} href={downloadUrl(cid, p, v)} name={p.split("/").pop() || p} onPreview={setLight} onOpen={open} />;
+            const whole = localPath(f);
+            const p = splitFrag(whole)[0];
+            const open = onOpenArtifact ? () => openLocalPath(whole, cid, onOpenArtifact) : undefined;
+            return <FileCard key={f} href={downloadUrl(cid, p, v)} name={p.split("/").pop() || p} onPreview={openLightbox} onOpen={open} />;
           })}
         </div>
       )}
-      {light && <Lightbox src={light} onClose={() => setLight(null)} />}
     </div>
   );
+}
+
+// The open image lives in a module store and renders once at the app root (LightboxHost), not inside
+// the message that owns the image: a message block re-renders or leaves the mounted window when new
+// chat or tool events arrive, and the viewer must stay open through that.
+let lightSrc: string | null = null;
+const lightSubs = new Set<() => void>();
+const setLightSrc = (src: string | null) => { lightSrc = src; lightSubs.forEach((f) => f()); };
+export const openLightbox = (src: string) => setLightSrc(src);
+const closeLightbox = () => setLightSrc(null);
+const subLight = (f: () => void) => { lightSubs.add(f); return () => { lightSubs.delete(f); }; };
+export function LightboxHost() {
+  const src = useSyncExternalStore(subLight, () => lightSrc);
+  return src ? <Lightbox key={src} src={src} onClose={closeLightbox} /> : null;
 }
 
 // Full-screen image viewer with its own pinch-zoom + pan (never the page's), and Android-back-to-close.
 // touch-action:none stops the browser from turning a pinch on the image into a page zoom; the gesture
 // math drives a CSS transform on the image instead. On open it pushes a history entry so the phone's
 // back button (a popstate) closes the viewer rather than navigating the SPA away.
-export function Lightbox({ src, onClose }: { src: string; onClose: () => void }) {
+function Lightbox({ src, onClose }: { src: string; onClose: () => void }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const st = useRef({ s: 1, tx: 0, ty: 0 });
@@ -923,19 +1001,24 @@ export function Lightbox({ src, onClose }: { src: string; onClose: () => void })
   const [zoomed, setZoomed] = useState(false);
 
   // Back button / history: closing via UI pops our pushed entry; a real back-press pops it for us.
+  // onClose is read through a ref and both effects run once per mount: the owner passes a new
+  // closure on every render (a streaming message re-renders often), and re-running the history
+  // effect would call history.back(), whose popstate then closes the viewer.
   const popped = useRef(false);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
     history.pushState({ ctLightbox: true }, "");
-    const onPop = () => { popped.current = true; onClose(); };
+    const onPop = () => { popped.current = true; closeRef.current(); };
     window.addEventListener("popstate", onPop);
     return () => { window.removeEventListener("popstate", onPop); if (!popped.current) history.back(); };
-  }, [onClose]);
+  }, []);
   // Escape to close on desktop.
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") closeRef.current(); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, []);
 
   const apply = () => { const el = imgRef.current; if (el) el.style.transform = `translate(${st.current.tx}px,${st.current.ty}px) scale(${st.current.s})`; };
   const clampT = () => {
@@ -1115,6 +1198,7 @@ function injectArtifactCss() {
   .ct-av-loading{flex:1;display:flex;align-items:center;justify-content:center;gap:9px;color:var(--text-3);font-size:13px;background:var(--panel)}
   .ct-av-spin{width:14px;height:14px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--accent);animation:spin .8s linear infinite}
   .ct-av-error{flex:1;overflow:auto;padding:18px;background:var(--panel);color:var(--text-2);font-size:13px}
+  .ct-file-match{display:block;text-align:left;background:var(--bg-3);color:var(--text);border-radius:8px;padding:12px;margin:6px 0;overflow-wrap:anywhere;max-width:100%}
   .ct-av-error b{display:block;margin-bottom:8px;color:var(--danger,#e0685f)}
   .ct-av-error pre{white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size:12px;background:var(--bg-2);border:1px solid var(--line-2);border-radius:8px;padding:12px}
   /* image lightbox */

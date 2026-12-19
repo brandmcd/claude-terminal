@@ -1,3 +1,4 @@
+import { codexWindowShares } from "./codex-usage-shares";
 // claude-terminal server (Bun). Two roles, path-routed by nginx:
 //   - Terminal sidecar (owner-gated): /overlay.js, /upload, /sessions*, /theme, /usage (figure)
 //     mounted by nginx at claude.<domain>/_ct/*  (strip prefix)
@@ -7,6 +8,7 @@
 // transcripts itself. HOME-relative for the per-instance terminal bits (tab-registry, settings,
 // tmux), so the same binary runs for the host owner and inside each guest container.
 import { isWorkUser, WORK_SUFFIX } from "./transcripts.ts";
+import { hostMirror, mirrorPlanName, planAt, setHostUser, type Mirror } from "./plan.ts";
 import { mkdir, rename, chmod } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, dirname } from "node:path";
@@ -15,16 +17,19 @@ import { Database } from "bun:sqlite";
 import webpush from "web-push";
 import { buildCostReport } from "./cost.ts";
 import { Connections } from "./connections.ts";
-import { appRoutes, type AppCtx } from "./app-server.ts";
+import { readRation } from "./ration.ts";
+import { appRoutes, startSpawned, type AppCtx } from "./app-server.ts";
 import { initSubscriptionResume } from "./subscription-resume.ts";
+import { installRestartWake } from "./restart-wake.ts";
 import { startStatusPush, type StatusPayload } from "./status-push.ts";
-import { liveActivity, setBuiltinMcp, builtinMcpNames } from "./app-runner.ts";
+import { liveActivity, setBuiltinMcp, builtinMcpNames, get as getLiveConv } from "./app-runner.ts";
 import { reserveMcpNames } from "./app-mcp.ts";
 import { initBstats, recordSample, countEvent, buildReport } from "./battery-stats.ts";
 
 const CONFIG_PATH = process.argv[2] || join(import.meta.dir, "config.json");
 const cfg = JSON.parse(await Bun.file(CONFIG_PATH).text());
 const OWNER: string = cfg.owner;
+setHostUser(OWNER); // the host owner's plan mirror lives under HOST_PLAN_DIR/<owner>
 const DB_PATH: string = cfg.db;
 const PORT = Number(process.env.PORT || cfg.port || 7682);
 // 127.0.0.1 on the host (nginx is local); guests set "0.0.0.0" so docker port
@@ -155,6 +160,21 @@ function partsSeries(hours: Map<string, any>, now: Date, n: number): Record<stri
   for (const k of PART_KEYS) out[k] = sparkSeries(hours, now, n, k);
   return out;
 }
+// One series per connected plan with output in the window, in the order first used. Each hour's
+// numbers are that plan's own output (hourly_plan, judged per record), never an hour-start lookup.
+function sparkPlans(rows: { plan: string; hour_utc: string; output: number }[], now: Date, n: number, mirror: Mirror): { id: string; name: string; data: number[] }[] {
+  const out = new Map<string, number[]>();
+  const idx = new Map<string, number>();
+  for (let i = 0; i < n; i++) idx.set(hourKeyOf(new Date(now.getTime() - (n - 1 - i) * 3600e3)), i);
+  for (const r of [...rows].sort((a, b) => (a.hour_utc < b.hour_utc ? -1 : a.hour_utc > b.hour_utc ? 1 : 0))) {
+    const i = idx.get(r.hour_utc);
+    if (i == null || !r.output || r.plan === "shared" || r.plan === "box") continue;
+    let data = out.get(r.plan);
+    if (!data) out.set(r.plan, (data = new Array(n).fill(0)));
+    data[i] += r.output;
+  }
+  return [...out].map(([id, data]) => ({ id, name: mirrorPlanName(mirror, id), data }));
+}
 function splitCents(amounts: Record<string, number>, pot: number): Record<string, number> {
   const total = Object.values(amounts).reduce((a, b) => a + b, 0);
   const cents: Record<string, number> = {};
@@ -169,6 +189,7 @@ function splitCents(amounts: Record<string, number>, pot: number): Record<string
 
 const qUsers = db?.query("SELECT user FROM cumulative ORDER BY user") as any;
 const qHours = db?.query("SELECT * FROM hourly WHERE user = ?") as any;   // * : the per-category columns too
+const qPlanHours = db?.query("SELECT plan, hour_utc, output FROM hourly_plan WHERE user = ? AND hour_utc >= ?") as any;
 const qCum = db?.query("SELECT * FROM cumulative WHERE user = ?") as any;
 const qMeta = db?.query("SELECT * FROM meta WHERE user = ?") as any;
 
@@ -612,6 +633,9 @@ function buildLeaderboard() {
   // split, the monthly chart) counts only the billed row.
   const present = new Set((qUsers.all() as any[]).map((r) => r.user as string));
   const bases = [...new Set([...present].map((u) => (isWorkUser(u) ? u.slice(0, -WORK_SUFFIX.length) : u)))];
+  // Retired agents (cfg.leaderboardHide, stonkbot shut down 2026-11-06) get no card. Their output
+  // still goes into byMonth, so the monthly split and its bills stay as they were.
+  const hide = new Set<string>(cfg.leaderboardHide || []);
   for (const user of bases) {
     const hours = new Map<string, any>();
     const cum: Record<string, number> = zeroParts();
@@ -637,6 +661,8 @@ function buildLeaderboard() {
     }
     let active = false;
     if (last) { const t = Date.parse(last); if (!isNaN(t)) active = now.getTime() - t <= ACTIVE_MS; }
+    if (hide.has(user)) continue;
+    const mirror = hostMirror(user), plan = planAt(mirror.periods, now.getTime());
     users.push({
       user,
       name: cfg.names?.[user] || titleCase(user),
@@ -646,6 +672,8 @@ function buildLeaderboard() {
       color: cfg.colors?.[user] || null,
       host: (cfg.hosts || []).includes(user),
       billed: present.has(user),
+      plan,
+      tag: plan === "shared" ? null : mirrorPlanName(mirror, plan),
       output_5h: rolling(hours, "output", now),
       tokens_5h: rolling(hours, "total", now),
       output_total: cum.output,
@@ -661,6 +689,8 @@ function buildLeaderboard() {
       month_total: month.total,
       month_parts: partsOf(month),
       total_parts: partsOf(cum),
+      spark_plans: sparkPlans(qPlanHours.all(user, hourKeyOf(new Date(now.getTime() - SPARK_HOURS * 3600e3))), now, SPARK_HOURS, mirror),
+      hourly_all: sparkSeries(hours, now, HOURLY_HOURS),
     });
   }
 
@@ -1052,38 +1082,11 @@ function cors(req: Request): Record<string, string> {
 }
 // #endregion
 
-// #region spawn a detached worker tab (POST /sessions/spawn)
-// Both the `claude-spawn` CLI and this endpoint go through the same helper script, so the
-// tricky bits (workspace-trust pre-seed, safe prompt quoting, PATH, tmux socket) live in
-// exactly one place. Guests own session creation via their in-container sidecar, so this
-// endpoint is how a guest's Claude spins off a task tab too.
-const SPAWN_HELPER: string =
-  cfg.spawnHelper ||
-  (existsSync(join(HOME, ".local/bin/claude-spawn")) ? join(HOME, ".local/bin/claude-spawn") : "/usr/local/bin/claude-spawn");
-// Default working dir when a spawn names none: an already-trusted root (the host's files
-// root, a guest's /workspace). Falls back to HOME.
+// #region spawn a detached worker (POST /sessions/spawn)
+// A spawn is an /app chat (app-server.ts startSpawned): one process, owned by this server, listed in
+// the chat page. `claude-spawn` is a thin client of this route. Default working dir when a spawn
+// names none: the host's files root or a guest's /workspace (cfg.spawnCwd). Falls back to HOME.
 const SPAWN_CWD: string = cfg.spawnCwd || HOME;
-
-async function spawnWorker(name: string | undefined, cwd: string, prompt: string, model?: string): Promise<{ id: string } | { error: string }> {
-  const args = [SPAWN_HELPER, "--cwd", cwd, "--prompt-file", "-"]; // prompt over stdin: no argv limit, no quoting
-  if (name) args.push("--name", name);
-  if (model) args.push("--model", model); // straight through to `claude --model`; omitted = the CLI's default
-  try {
-    const proc = Bun.spawn(args, {
-      env: { ...process.env, TMUX_TMPDIR: process.env.TMUX_TMPDIR || "/tmp" },
-      stdin: "pipe", stdout: "pipe", stderr: "pipe",
-    });
-    proc.stdin.write(prompt);
-    await proc.stdin.end();
-    const out = (await new Response(proc.stdout).text()).trim();
-    const err = (await new Response(proc.stderr).text()).trim();
-    const code = await proc.exited;
-    if (code !== 0 || !out) return { error: err || `claude-spawn exited ${code}` };
-    return { id: out.split("\n").pop()!.trim() };
-  } catch (e: any) {
-    return { error: `could not run ${SPAWN_HELPER}: ${e?.message || e}` };
-  }
-}
 // #endregion
 
 // External network connections (OpenVPN + Tailscale). Inert unless cfg.netApplyHelper
@@ -1123,6 +1126,7 @@ const APP_MORE_MODELS: { id: string; label: string }[] = cfg.appMoreModels || [
 setBuiltinMcp(cfg.appBuiltinMcp);
 reserveMcpNames(builtinMcpNames());
 const appCtx: AppCtx = {
+  codexWindowShares: (reset, seconds) => codexWindowShares(db, reset, seconds, outputWeight, cfg.codexGuestUsageLog || "/var/lib/ct-guest-gate/codex-usage.jsonl"),
   sharedTools: cfg.appGuest ? undefined : { url: `http://127.0.0.1:${PORT}`, owner: OWNER, vault: join(HOME, "vault") },
   allowed,
   cors,
@@ -1145,6 +1149,7 @@ const appCtx: AppCtx = {
   defaultModel: typeof cfg.appDefaultModel === "string" ? cfg.appDefaultModel : undefined,
   maxEffort: typeof cfg.appMaxEffort === "string" ? cfg.appMaxEffort : undefined,
   codexModels: Array.isArray(cfg.appCodexModels) ? (cfg.appCodexModels as string[]) : undefined, // GPT ids a guest may use via ct-guest-gate
+  noDelete: !!cfg.appNoDelete, // refuse /app/api/delete and delete-from (FTC accounts)
   board: !!cfg.appBoard, // the team to-do board window and /app/api/board (board.ts)
   sketchDir: typeof cfg.appSketchDir === "string" ? cfg.appSketchDir : undefined, // Sketchpad window + /app/api/sketches
   inventoryFile: typeof cfg.appInventoryFile === "string" ? cfg.appInventoryFile : undefined, // Parts Inventory window + /app/api/inventory
@@ -1154,6 +1159,7 @@ const appCtx: AppCtx = {
   autoTitlesFile: join(STATE_DIR, "claude-app-autotitles.json"),
   mcpFile: join(STATE_DIR, "claude-app-mcp.json"),
   claudeDir: join(HOME, ".claude"),
+  configPath: CONFIG_PATH,
   // Rolling 5-hour output tokens for the owner + a link to the usage dashboard, for the app's
   // usage chip (mirrors the terminal-side usage view). Null when there's no usage DB.
   ownerUsage: () => {
@@ -1265,6 +1271,10 @@ const server = Bun.serve({
 
     // Deterministic live push: the collector POSTs here after it commits usage.db.
     // The server binds 127.0.0.1 only, so this is inherently localhost-only.
+    if (req.method === "GET" && path === "/ration") {
+      if (!allowed(req)) return new Response("Forbidden", { status: 403 });
+      return Response.json(readRation() ?? { active: false }, { headers: cors(req) });
+    }
     // The tab bar's usage figure. Always answers; terminal-only guests get nulls.
     if (req.method === "GET" && path === "/usage") {
       if (!allowed(req)) return new Response("Forbidden", { status: 403 });
@@ -1451,6 +1461,10 @@ const server = Bun.serve({
       // `app: true` comes from ct-hook in an /app chat: `id` is then the conversation id, and the hook
       // sends the chat title and the start of the reply, since there is no tab-registry entry to read.
       const app = body.app === true;
+      // A `claude -p` started from inside a chat inherits the chat's sdk-ts entrypoint, so its Stop
+      // hook also reports here, under its own session id. That session is not a chat: the push showed
+      // its output and tapping it opened nothing that held the text. Only chats this sidecar runs count.
+      if (app && !getLiveConv(id)) return Response.json({ ok: true, suppressed: true, reason: "not a chat" });
       const t = app
         ? [body.chat, body.reply].filter(Boolean).map(String).join(": ").slice(0, 300) || "Chat"
         : (await titleForSession(id)) || `Session ${id}`;
@@ -1532,9 +1546,7 @@ const server = Bun.serve({
       pending.set(id, Math.floor(Date.now() / 1000)); // show it immediately
       return Response.json({ id }, { headers: cors(req) });
     }
-    // Spin off a NEW detached tab running a fresh Claude on a task. The session is
-    // created immediately (unlike /sessions/new, which defers creation to when the tab
-    // is opened); pending still registers it so the chip shows without a /sessions poll.
+    // Spin off a NEW chat running a fresh Claude on a task. It is an /app chat, not a terminal tab.
     if (req.method === "POST" && path === "/sessions/spawn") {
       if (!allowed(req)) return new Response("Forbidden", { status: 403 });
       let body: any = {}; try { body = await req.json(); } catch {}
@@ -1544,10 +1556,10 @@ const server = Bun.serve({
       const name = body.name ? String(body.name).replace(/[^A-Za-z0-9_-]/g, "") : undefined;
       // Model alias or full id (opus, fable, claude-fable-5-1). Same charset the CLI accepts.
       const model = body.model ? String(body.model).replace(/[^A-Za-z0-9._-]/g, "").slice(0, 64) : undefined;
-      const res = await spawnWorker(name || undefined, cwd, prompt, model || undefined);
-      if ("error" in res) return new Response(res.error, { status: 500 });
-      pending.set(res.id, Math.floor(Date.now() / 1000)); // show the tab instantly
-      return Response.json({ id: res.id }, { headers: cors(req) });
+      if (!existsSync(cwd) || !statSync(cwd).isDirectory()) return new Response(`cwd is not a directory: ${cwd}`, { status: 400 });
+      const res = startSpawned(appCtx, { prompt, cwd, name, model: model || undefined });
+      // id = the spawn name (what claude-spawn prints and the parent's spawn card links by).
+      return Response.json({ id: res.name, sessionId: res.id }, { headers: cors(req) });
     }
     if (req.method === "POST" && path === "/sessions/close") {
       if (!allowed(req)) return new Response("Forbidden", { status: 403 });
@@ -1665,5 +1677,19 @@ setInterval(() => void reapStaleTabs(), 60 * 60_000);
 try {
   initSubscriptionResume({ file: join(STATE_DIR, "claude-app-subscription-resume.json"), port: PORT, owner: OWNER });
 } catch (e) { console.error("subscription-resume init failed", e); }
+
+// A restart no longer waits for every chat to go idle: on SIGTERM the chats it cuts off are written
+// down, and on start each is sent a turn to pick its work back up (restart-wake.ts).
+try {
+  installRestartWake({
+    file: join(STATE_DIR, "claude-app-restart-wake.json"), port: PORT, owner: OWNER,
+    // An /app chat's title, from its transcript wherever its project folder is.
+    titleFor: async (id) => {
+      const root = join(process.env.HOME || "/home/filip", ".claude", "projects");
+      for (const d of readdirSync(root)) { const tp = join(root, d, `${id}.jsonl`); if (existsSync(tp)) return lastAiTitle(tp); }
+      return null;
+    },
+  });
+} catch (e) { console.error("restart-wake init failed", e); }
 
 console.log(`claude-terminal listening on http://${server.hostname}:${server.port} (owner=${OWNER}, db=${DB_PATH})`);

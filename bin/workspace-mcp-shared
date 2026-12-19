@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Run one stored workspace-mcp server as a shared streamable-HTTP service.
+
+systemd starts it as ct-workspace-mcp@<name>.service. The command, args and env come from the chat
+app's stored MCP config (STATE_DIR/claude-app-mcp.json) and the port from claude-app-mcp-shared.json
+beside it, so the shared instance uses the same account settings the Connections page shows.
+Chats then connect to it over HTTP (shared-workspace-mcp.ts) instead of each starting two stdio copies.
+"""
+import json
+import os
+import sys
+
+name = sys.argv[1]
+state = sys.argv[2] if len(sys.argv) > 2 else os.path.expanduser("~/.claude")
+with open(os.path.join(state, "claude-app-mcp.json")) as f:
+    cfg = json.load(f)[name]
+with open(os.path.join(state, "claude-app-mcp-shared.json")) as f:
+    port = str(int(json.load(f)[name]))
+
+env = {**os.environ, **(cfg.get("env") or {}), "PORT": port, "WORKSPACE_MCP_PORT": port, "WORKSPACE_MCP_HOST": "127.0.0.1"}
+args = [cfg["command"], *cfg.get("args", []), "--transport", "streamable-http"]
+os.execvpe(cfg["command"], args, env)

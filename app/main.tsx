@@ -1,3 +1,7 @@
+import {withSendQueue, replaySend} from "./queue-replay";
+import { ProjectMenu, useProjects, belongs } from "./projects";
+import {rankChats, readRanks, saveRanks} from "./sidebar-order";
+import "./file-album.js";
 import { chatTitle } from "../chat-title";
 // Chat-app front-end. A Claude-app-style UI that drives Claude Code through the
 // headless Agent SDK via the /app* routes in app-server.ts. The terminal stays one
@@ -11,7 +15,8 @@ import { VoiceMode, type VoiceBridge, readAloud, stopReadAloud } from "./voice";
 import { useDictation } from "./dictation";
 import { AskCard, type EmailDraft } from "./askcard";
 import * as offline from "./offline";
-import { AssistantContent, ArtifactViewer, FileCard, Lightbox, downloadUrl, noteFromText, openLocalPath, type Artifact } from "./artifacts";
+import { fetchConversation, LiveSnapshotUnavailable } from "./conversation-fetch";
+import { AssistantContent, ArtifactViewer, FileCard, LightboxHost, openLightbox, downloadUrl, noteFromText, openLocalPath, type Artifact } from "./artifacts";
 import { isAgentTool, AgentToolCard, SpawnedWork, registerTranscriptRenderer, isSpawnTabTool, SpawnTabButton, setOpenConversation } from "./agents";
 import { toolDisplay } from "./toollabels";
 import { extractShopCards, ShopGallery } from "./shopcards";
@@ -20,10 +25,12 @@ import { TaskPanel } from "./taskpanel";
 import { BoardStrip } from "./board";
 import { SketchStrip } from "./sketch";
 import { InventoryStrip } from "./inventory";
-import { ConnectionsModal } from "./connections";
+import { ConnectionsModal, useMcpNeedsAuth } from "./connections";
 import { Clawd, Elapsed, MascotProvider } from "./clawd";
 import { Desktop } from "./desktop";
 import { APPS } from "./apps";
+import { WrappedAnnounce } from "./wrapped-announce";
+const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 
 marked.setOptions({ gfm: true, breaks: true });
 
@@ -115,7 +122,7 @@ type Agent = { name: string; description?: string };
 type SessionSettings = { effortLevel?: EffortLevel | null; advisorModel?: string | null; fastMode?: boolean | null; alwaysThinkingEnabled?: boolean | null };
 type Conv = { provider?: Provider; model?: string; sessionId: string; title: string; cwd: string | null; mtime: number; pending?: boolean; queuedText?: string };
 type AppEvent =
-  | { t: "init"; sessionId: string; model: string; cwd: string; _seq?: number }
+  | { t: "init"; sessionId: string; model: string; plan?: string; cwd: string; _seq?: number }
   | { t: "text"; model?: string; text: string; bid?: string; _seq?: number }
   | { t: "text_delta"; model?: string; text: string; bid?: string; _seq?: number }
   | { t: "thinking"; text: string; bid?: string; _seq?: number }
@@ -128,11 +135,13 @@ type AppEvent =
   | { t: "compacting"; active: boolean; _seq?: number }
   | { t: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; email?: EmailDraft; _seq?: number }
   | { t: "ask_done"; askId: string; answer: string; _seq?: number }
-  | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; _seq?: number }
+  | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string }; _seq?: number }
+  | { t: "convs" }                                                     // the chat list changed (a chat was created): refresh the sidebar
   | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage; _seq?: number }
-  | { t: "notice"; kind: "task" | "peer" | "info" | "skill"; text: string; from?: string; status?: string; _seq?: number }
+  | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string; _seq?: number }
   | { t: "busy"; busy: boolean; since?: number; _seq?: number }
   | { t: "error"; message: string; _seq?: number }
+  | { t: "plan_reauth"; plan: string; name: string; _seq?: number } // this chat's plan needs a sign-in
   | { t: "closed"; _seq?: number }
   | { t: "hello"; epoch: string; seq: number; resync: boolean }        // first frame of every stream: the log's identity + cursor
   | { t: "hb" }                                                        // liveness, every 15s while the socket is up
@@ -141,6 +150,7 @@ type AppEvent =
   | { t: "context"; used: number; max?: number; _seq?: number }        // context occupancy, from the usage on each assistant message
   | { t: "model"; model: string; _seq?: number }                       // the model this conversation runs on
   | { t: "settings"; settings: SessionSettings; _seq?: number }         // effort / advisor model / fast mode for this conversation
+  | { t: "plan"; plan: string; _seq?: number }                         // the plan the live process runs on
   | { t: "agent_done"; id: string; status: "completed" | "failed" | "stopped"; summary?: string; _seq?: number }; // a background subagent finished
 type Phase = "starting" | "waiting" | "thinking" | "writing" | "tool" | "retrying" | "limited" | "compacting" | "idle";
 
@@ -151,12 +161,13 @@ type SubscriptionWin = { utilization: number | null; resetsAt: string | null };
 type Subscription = { available: boolean; subscription: string | null; fiveHour: SubscriptionWin | null; sevenDay: SubscriptionWin | null } | null;
 
 type Item =
-  | { kind: "user"; text: string; midTurn?: boolean; uuid?: string }
+  | { kind: "user"; text: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string } } // held: waiting for the running answer to end, then runs on the new model or plan pick
   | { kind: "assistant"; model?: string; text: string; usage?: TurnUsage; bid?: string }
   | { kind: "thinking"; text: string; tokens?: number; started?: number; elapsed?: number; _peak?: number; _base?: number; bid?: string }
   | { kind: "tool"; id: string; name: string; input: unknown; result?: unknown; isError?: boolean; progress?: { tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string }; done?: "completed" | "failed" | "stopped" }
   | { kind: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; email?: EmailDraft; answered?: string }
-  | { kind: "notice"; noticeKind: "task" | "peer" | "info" | "skill"; text: string; from?: string; status?: string }
+  | { kind: "notice"; noticeKind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string }
+  | { kind: "reauth"; plan: string; name: string } // sign-in card for a plan whose token died
   | { kind: "compact"; savedTokens?: number; durationMs?: number; pctBefore?: number; pctAfter?: number };
 // #endregion
 
@@ -330,11 +341,11 @@ const api = {
   // for the whole transcript.
   convMeta: (id: string) => withTimeout(fetch(`/app/api/conversation/${encodeURIComponent(id)}?meta=1`).then(J)),
   conversation: (id: string, since?: number) =>
-    withTimeout(fetch(`/app/api/conversation/${encodeURIComponent(id)}${since && since > 0 ? `?since=${since}` : ""}`).then(J)),
+    fetchConversation(`/app/api/conversation/${encodeURIComponent(id)}${since && since > 0 ? `?since=${since}` : ""}`),
   start: (b: { text: string; resume?: string; model?: string; cwd?: string; cid?: string; voice?: boolean; settings?: SessionSettings }) =>
-    fetch("/app/api/start", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, tz: clientTz() }) }).then(J),
+    fetch("/app/api/start", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, human: true, tz: clientTz() }) }).then(J),
   send: (b: { id: string; text: string; cid?: string }) =>
-    fetch("/app/api/send", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, tz: clientTz() }) }).then(J),
+    fetch("/app/api/send", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, human: true, tz: clientTz() }) }).then(J),
   deleteFrom: (b: { id: string; uuid: string }) =>
     fetch("/app/api/delete-from", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }).then(J),
   edit: (b: { id: string; uuid: string; text: string; cid: string; model?: string }) =>
@@ -393,6 +404,13 @@ const api = {
   // opaqueredirect, so the poll can tell "signed out" apart from "link down".
   statuses: () => withTimeout(fetch("/app/api/statuses", { redirect: "manual" }).then((r) => { if (r.type === "opaqueredirect") throw new SignedOut(); return J(r); })),
   search: (q: string, offset: number, signal: AbortSignal) => withTimeout(fetch(`/app/api/search?q=${encodeURIComponent(q)}&offset=${offset}`, { signal }).then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })),
+  ration: () => withTimeout(fetch("/app/api/ration").then(J)),
+  plan: () => withTimeout(fetch("/app/api/plan").then(J)),
+  planPost: (path: string, body?: object) =>
+    fetch("/app/api/plan" + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) }).then(J),
+  planRename: (id: string, name: string) =>
+    fetch("/app/api/plan/" + id, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ name }) }).then(J),
+  planDisconnect: (id: string) => fetch("/app/api/plan/" + id, { method: "DELETE" }).then(J),
   answerAsk: (id: string, askId: string, answer: string) =>
     fetch("/app/api/ask-answer", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, askId, answer }) }).then(J),
 };
@@ -481,7 +499,7 @@ function applyEvent(items: Item[], e: AppEvent, model?: string | null): Item[] {
       // A loaded skill arrives as a user message that dumps the whole skill file. Render a compact card.
       const sk = skillLoadName(e.text);
       if (sk) return [...items, { kind: "notice", noticeKind: "skill", text: sk }];
-      return [...items, { kind: "user", text: sanitizeUserText(e.text), ...(e.midTurn ? { midTurn: true } : {}), ...(e.uuid ? { uuid: e.uuid } : {}) }];
+      return [...items, { kind: "user", text: sanitizeUserText(e.text), ...(e.midTurn ? { midTurn: true } : {}), ...(e.uuid ? { uuid: e.uuid } : {}), ...(e.held ? { held: true } : {}), ...(e.ranOn ? { ranOn: e.ranOn } : {}) }];
     }
     case "text":
     case "text_delta": {
@@ -550,6 +568,7 @@ function applyEvent(items: Item[], e: AppEvent, model?: string | null): Item[] {
       return [...items, { kind: "compact", savedTokens: saved || undefined, durationMs: e.durationMs, pctBefore, pctAfter }];
     }
     case "notice": return [...items, { kind: "notice", noticeKind: e.kind, text: e.text, from: e.from, status: e.status }];
+    case "plan_reauth": return [...items, { kind: "reauth", plan: e.plan, name: e.name }];
     case "result": {
       // Stamp the turn's real token usage onto the most recent assistant block so the summary can
       // show it (output = tokens Claude actually generated, incl. thinking + tool-call args).
@@ -568,6 +587,39 @@ function applyEvent(items: Item[], e: AppEvent, model?: string | null): Item[] {
       const c = items.slice(); c[idx] = { ...(c[idx] as Extract<Item, { kind: "ask" }>), answered: e.answer }; return c;
     }
     default: return items; // init/busy/status/context/model/hello/hb/compacting/closed/error/tool_start carry no item
+  }
+}
+
+// During a rolling upgrade the old server fails to snapshot busy Codex
+// threads. Replay the existing authenticated stream up to its hello cursor,
+// then let the normal subscription resume from that exact position.
+async function openConversation(id: string, since: number) {
+  try { return await api.conversation(id, since); }
+  catch (error) {
+    if (!(error instanceof LiveSnapshotUnavailable) || !id.startsWith("codex-")) throw error;
+    const meta = await api.convMeta(id);
+    if (!meta.live || !meta.busy || !meta.epoch) return api.conversation(id);
+    const stream = new EventSource(`/app/stream/${encodeURIComponent(id)}?epoch=${encodeURIComponent(meta.epoch)}&since=-1`);
+    const events: AppEvent[] = [];
+    let seq = -1;
+    try {
+      await withTimeout(new Promise<void>((resolve, reject) => {
+        stream.onerror = () => reject(error);
+        stream.onmessage = ({ data }) => {
+          let event: AppEvent;
+          try { event = JSON.parse(data); } catch { reject(error); return; }
+          if (event.t === "hello") {
+            if (event.resync || event.epoch !== meta.epoch || event.seq < 0) reject(error);
+            seq = event.seq;
+          } else if ("_seq" in event && event._seq != null) {
+            if (event._seq !== events.length) { reject(error); return; } // truncated log
+            events.push(event);
+            if (event._seq === seq) resolve();
+          }
+        };
+      }), 30000);
+    } finally { stream.close(); }
+    return { ...meta, events, seq, partial: true, delta: false };
   }
 }
 
@@ -598,6 +650,7 @@ export interface StoreHooks {
   onEvent: (store: ConvStore, e: AppEvent) => void;      // raw event tap (voice mode + stall clock)
   onContext: (store: ConvStore) => void;                 // refresh the context gauge
   onResync: (store: ConvStore) => void;                  // the runner's log is a different epoch than our cursor: reload from the transcript
+  onList: () => void;                                    // the chat list changed on the server
 }
 
 // How long an unacknowledged optimistic user turn keeps the conversation "busy" once the SERVER has
@@ -619,6 +672,9 @@ class ConvStore {
   phaseDetail: string | undefined = undefined;
   model: string | null = null;  // what THIS conversation runs on (init / model events / replay), not the picker default
   settings: SessionSettings = {}; // effort / advisor model / fast mode for THIS conversation
+  runModel: string | null = null; // the model the live process runs on: only init / model events set it, a pick does not
+  plan: string | null = null;     // the plan THIS conversation's next message runs on (replay / init / plan events / a pick)
+  runPlan: string | null = null;  // the plan the live process runs on: init / plan events only
   ctx: { used: number; max?: number } | null = null; // context occupancy from the stream; the ring reads this
   busy = false;
   private busyStart = 0; // see turnStart()
@@ -651,8 +707,25 @@ class ConvStore {
   constructor(id: string, mgr: ConvManager) { this.id = id; this.mgr = mgr; }
 
   subscribe = (l: () => void) => { this.subs.add(l); return () => { this.subs.delete(l); }; };
-  signal() { this.version++; for (const l of this.subs) l(); }            // notify view only
-  private touch() { this.version++; this.touched = Date.now(); for (const l of this.subs) l(); this.scheduleCache(); } // notify + cache
+  // Reduce every event immediately for replay, voice and persistence. React's
+  // external store subscriber runs synchronously, so only wake it once per
+  // streaming interval. A control event or block boundary flushes the tail.
+  private paintTimer: ReturnType<typeof setTimeout> | null = null;
+  private cancelPaint() {
+    if (this.paintTimer !== null) clearTimeout(this.paintTimer);
+    this.paintTimer = null;
+  }
+  signal() {
+    this.cancelPaint();
+    this.version++;
+    for (const l of this.subs) l();
+  }
+  private touch(streaming = false) {
+    this.touched = Date.now();
+    if (!streaming || !this.subs.size) this.signal();
+    else if (this.paintTimer === null) this.paintTimer = setTimeout(() => this.signal(), 80);
+    this.scheduleCache();
+  }
 
   // ---- the one and only EventSource ----
   connect(tail = false) {
@@ -682,6 +755,7 @@ class ConvStore {
   // ---- event reduction (the single applyEvent per conversation) ----
   ingest(e: AppEvent) {
     if (e.t === "hb") return; // lastHb already stamped in onmessage
+    if (e.t === "convs") { this.mgr.hooks?.onList(); return; }
     if (e.t === "hello") {
       if (e.resync) {
         // Our cursor belongs to a log this runner never had (it restarted). Drop it and reload.
@@ -708,7 +782,8 @@ class ConvStore {
     switch (e.t) {
       case "init":
         if (e.sessionId && e.sessionId !== this.id) this.mgr.rebind(this, e.sessionId);
-        if (e.model) this.model = e.model;
+        if (e.model) { this.model = e.model; this.runModel = e.model; }
+        if (e.plan) { this.plan = e.plan; this.runPlan = e.plan; }
         this.mgr.hooks?.onInit(this, e.sessionId);
         return;
       case "status": {
@@ -725,11 +800,13 @@ class ConvStore {
         // thinking, instead of whenever the next unrelated event happened to land.
         const i = findBlock(this.items, e.bid);
         if (i >= 0) { const it = this.items[i]; if (it.kind === "thinking" && it.started && it.elapsed == null) { const c = this.items.slice(); c[i] = { ...it, elapsed: Date.now() - it.started }; this.items = c; this.touch(); } }
+        if (this.paintTimer !== null) this.signal();
         return;
       }
       case "context": this.ctx = { used: e.used, max: e.max ?? this.ctx?.max }; this.signal(); this.mgr.hooks?.onContext(this); return;
-      case "model": this.model = e.model; this.signal(); return;
+      case "model": this.model = e.model; this.runModel = e.model; this.signal(); return;
       case "settings": this.settings = e.settings || {}; this.signal(); return;
+      case "plan": this.plan = e.plan; this.runPlan = e.plan; this.signal(); return;
       case "busy": if (e.busy && e.since) this.busyStart = e.since; if (this.busy !== e.busy) { this.busy = e.busy; if (!e.busy) { this.items = freezeOpen(this.items); this.touch(); } else this.signal(); } return;
       case "compacting":
         this.compacting = e.active; this.compactStart = e.active ? (this.compactStart || Date.now()) : 0; this.signal(); return;
@@ -742,6 +819,16 @@ class ConvStore {
         // agent's turn, and simply appends: with block ids a reply in progress keeps growing in its
         // own block above it, so there is nothing to pin or tag any more.
         const clean = sanitizeUserText(e.text);
+        // A held message, or a held message now running: it is one bubble (by its id) whose state
+        // changes. Running, it moves to the end, under the answer it waited for.
+        if (e.held || e.ranOn) {
+          const pe = e.cid ? this.pendingEcho.findIndex((p) => p.cid === e.cid) : -1;
+          if (pe !== -1) { this.pendingEcho.splice(pe, 1); if (this.sendState === "sending") this.setSendState("delivered"); }
+          const at = this.items.findIndex((x) => x.kind === "user" && !!x.uuid && (x.uuid === e.uuid || x.uuid === e.cid));
+          const rest = at === -1 ? this.items : [...this.items.slice(0, at), ...this.items.slice(at + 1)];
+          this.items = e.held && at !== -1 ? this.items.map((x, k) => (k === at ? { ...x, held: true } : x)) : applyEvent(e.ranOn ? freezeOpen(rest) : rest, e);
+          this.touch(); return;
+        }
         const i = e.cid ? this.pendingEcho.findIndex((p) => p.cid === e.cid) : this.pendingEcho.findIndex((p) => p.text === clean);
         if (i !== -1) { this.pendingEcho.splice(i, 1); if (this.sendState === "sending") this.setSendState("delivered"); return; }
         const last = this.items[this.items.length - 1];
@@ -755,7 +842,10 @@ class ConvStore {
       case "error":
         this.busy = false; this.items = [...freezeOpen(this.items), { kind: "assistant", text: "\n\n_error: " + e.message + "_" }]; this.touch(); return;
       case "closed": this.items = freezeOpen(this.items); this.phase = "idle"; this.busy = false; this.touch(); this.disconnect(); return;
-      default: this.items = applyEvent(this.items, e, this.model); this.touch(); return;
+      default:
+        this.items = applyEvent(this.items, e, this.model);
+        this.touch(e.t === "text_delta" || e.t === "thinking_delta" || e.t === "thinking_progress");
+        return;
     }
   }
 
@@ -764,6 +854,8 @@ class ConvStore {
   // now (so the send is visibly acknowledged) but pinned BELOW the reply that is still streaming
   // instead of splitting it. doEdit passes false, because a rewind cancels the running turn and its rerun
   // must appear under the edited bubble, not above it.
+  // The server refused the turn (e.g. the session runs in a terminal tab): show its one line under the bubble.
+  sendRefused(message: string) { this.pendingEcho = []; this.busy = false; this.sendState = null; this.items = [...freezeOpen(this.items), { kind: "assistant", text: "\n\n_" + message + "_" }]; this.touch(); }
   addOptimisticUser(text: string, cid?: string) { this.pendingEcho.push({ cid, text, at: Date.now() }); this.items = applyEvent(this.items, { t: "user", text, ...(cid ? { uuid: cid } : {}), ...(this.busy ? { midTurn: true } : {}) }); this.busy = true; this.setSendState("sending"); this.touch(); }
   // Edit-and-rerun: drop the edited user bubble + everything after it (the forked turn streams in
   // below), and restore the pre-edit view if the server rejects the edit.
@@ -808,6 +900,19 @@ class ConvStore {
   deadSocket(now = Date.now()): boolean { return !!this.es && this.lastHb > 0 && now - this.lastHb > HB_DEAD; }
 
   // ---- hydration + reconcile (the cache-vs-network policy) ----
+  // The model this conversation runs on, from a /conversation answer. Model events carry no item, so
+  // the item fold drops them: a reloaded page showed the new-chat default for every chat that was not
+  // streaming, instead of the model that chat ran on (Ian, 2026-11-29). The server's per-chat choice
+  // wins; an older chat with no stored choice falls back to the transcript's last model event.
+  adoptModel(d: { model?: string | null; modelChoice?: string | null; plan?: string | null; planChoice?: string | null; live?: boolean; events?: AppEvent[] }) {
+    if (d.live && d.plan) this.runPlan = d.plan;
+    if (d.planChoice && d.planChoice !== this.plan) { this.plan = d.planChoice; this.signal(); }
+    let evModel: string | null = null;
+    for (const e of d.events || []) if (e.t === "model" && e.model) evModel = e.model;
+    const m = d.modelChoice || evModel || d.model;
+    if (d.live && d.model) this.runModel = d.model;
+    if (m && m !== this.model) { this.model = m; this.signal(); }
+  }
   hydrate(items: Item[], meta: { busy?: boolean; cwd?: string | null; evCount?: number }) {
     // A thinking timer that was live when the cache was written is stale now, whatever the clock
     // says: one read "Thinking 382m" the evening after a restart. Freeze every one on the way in.
@@ -847,9 +952,11 @@ class ConvStore {
   }
   // Server transcript is truth for committed history. We keep our own tail when it's AHEAD of the
   // server (live tokens, or a just-sent turn not yet in the transcript) so nothing flickers away.
-  reconcile(items: Item[], meta: { busy: boolean; cwd: string | null; evCount?: number }) {
+  reconcile(items: Item[], meta: { busy: boolean; cwd: string | null; evCount?: number; epoch?: string | null; seq?: number; partial?: boolean }) {
     this.cwd = meta.cwd; this.hydrated = true;
-    if (meta.evCount != null) { this.evCount = meta.evCount; this.evDirty = false; }
+    // `partial`: the snapshot also holds the running turn's half-written blocks, which are not
+    // transcript events, so the cursor cannot serve a later delta fetch.
+    if (meta.evCount != null) { this.evCount = meta.evCount; this.evDirty = !!meta.partial; }
     // Expire orphaned optimistic echoes BEFORE computing localAhead below. The server emits the user
     // echo within a second of accepting a turn, so one this old is never arriving (dead turn, backend
     // restart). Left in place it pins localAhead true forever, and the client then discards the server
@@ -864,12 +971,22 @@ class ConvStore {
       // replacing it away. Empty in the normal case, so this is the same wholesale replace it was.
       const unsent = this.trailingUnsent(items);
       const merged = unsent.length ? [...items, ...unsent] : items;
-      this.items = merged; this.cachedItems = merged;
+      // A network snapshot has not been written to IndexedDB yet. Diff
+      // against the previous cache, or a later flush writes only metadata.
+      this.items = merged;
+      // The transcript already holds every live event up to the server's cursor at the time it was
+      // read. Resuming the stream from our older cursor replayed those events on top of it: a reply
+      // and its tool calls appeared twice after switching back to a running chat, and the doubled
+      // rows shifted every block below them.
+      if (meta.epoch && typeof meta.seq === "number" && meta.seq >= 0) {
+        if (this.epoch !== meta.epoch) { this.epoch = meta.epoch; this.seq = meta.seq; }
+        else if (meta.seq > this.seq) this.seq = meta.seq;
+      }
     }
     // Trust the server's busy on a fresh reconcile so a stale cached busy clears (otherwise a finished
     // turn keeps the Stop button up). Stay busy only while we hold an unacknowledged optimistic send.
     this.busy = this.pendingEcho.length > 0 ? true : meta.busy;
-    this.signal();
+    this.touch();
   }
 
   // Turns at the END of our list that the server transcript doesn't have. A message sent while a turn
@@ -911,7 +1028,7 @@ class ConvStore {
     void offline.saveConvItems(this.id, its, i, { busy: this.busy, cwd: this.cwd, live: this.busy, evCount: this.evDirty ? 0 : this.evCount });
   }
 
-  teardown() { this.disconnect(); this.flushCache(); this.subs.clear(); }
+  teardown() { this.cancelPaint(); this.disconnect(); this.flushCache(); this.subs.clear(); }
   abandon() { this.disconnect(); if (this.cacheTimer) { clearTimeout(this.cacheTimer); this.cacheTimer = null; } this.subs.clear(); } // replaced by another store for the same id: write nothing, its cache entry belongs to that one now
 }
 
@@ -954,7 +1071,7 @@ class ConvManager {
   }
   private async seed(s: ConvStore) {
     if (s.hydrated || s.items.length) return;
-    try { const d = await api.conversation(s.id); if (!s.hydrated && !s.items.length) s.hydrate(foldEvents(d.events || [], [], d.model), { busy: d.busy, cwd: d.cwd }); } catch { /* live events still build it */ }
+    try { const d = await api.conversation(s.id); s.adoptModel(d); if (!s.hydrated && !s.items.length) s.hydrate(foldEvents(d.events || [], [], d.model), { busy: d.busy, cwd: d.cwd }); } catch { /* live events still build it */ }
   }
   private evict(activeId: string | null) {
     if (this.stores.size <= this.CAP) return;
@@ -971,11 +1088,18 @@ const manager = new ConvManager();
 // Rough token estimate for a tool (its call args + returned result). The SDK doesn't attribute
 // tokens per tool, but tool RESULTS are what fill the context, so ~chars/4 gives a useful sense of
 // which tools are expensive. Clearly labelled "~".
+// Items are replaced when a result arrives. Cache only the number so regrouping
+// a thread never has to stringify the same multi-megabyte inputs repeatedly.
+const toolEstimates = new WeakMap<Item, number>();
 function estToolTokens(it: Extract<Item, { kind: "tool" }>): number {
+  const cached = toolEstimates.get(it);
+  if (cached !== undefined) return cached;
   let n = 0;
   try { n += (contentToText(it.input) || "").length; } catch { /* */ }
   try { if (it.result !== undefined) n += (contentToText(it.result) || "").length; } catch { /* */ }
-  return Math.round(n / 4);
+  const tokens = Math.round(n / 4);
+  toolEstimates.set(it, tokens);
+  return tokens;
 }
 
 /**
@@ -1006,7 +1130,7 @@ function ToolCard({ it }: { it: Extract<Item, { kind: "tool" }> }) {
     const inp: any = it.input || {};
     const pretty = toolDisplay(it.name, inp);
     if (pretty) return pretty.summary;
-    if (it.name === "Bash") return inp.command || "";
+    if (it.name === "Bash") return String(inp.command || "").slice(0, 240);
     if (inp.file_path) return inp.file_path;
     if (inp.path) return inp.path;
     if (inp.pattern) return inp.pattern;
@@ -1035,18 +1159,21 @@ function ToolCard({ it }: { it: Extract<Item, { kind: "tool" }> }) {
 
 // A run of consecutive tool uses, collapsed into one accordion: "Used N tools · ~Xk tokens" (counts
 // up live). Open it to see each tool card. Single tools render on their own (no accordion).
-function ToolGroup({ tools, live }: { tools: Extract<Item, { kind: "tool" }>[]; live: boolean }) {
+// A run of back-to-back tool calls collapsed into one row: "Used N tools · ~Xk tokens". Open it to
+// see each call.
+function ToolGroup({ entries, live, render }: { entries: { it: Item; i: number }[]; live: boolean; render: (i: number) => React.ReactNode }) {
   const [open, setOpen] = useState(false);
+  const tools = entries.filter((e) => e.it.kind === "tool").map((e) => e.it as Extract<Item, { kind: "tool" }>);
   const n = tools.length;
   const est = tools.reduce((a, it) => a + estToolTokens(it), 0);
   return (
     <div className={"tool-group" + (open ? " open" : "")}>
       <button className="tool-group-head" onClick={() => setOpen((o) => !o)}>
         <svg className="chev" width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M9 6l6 6-6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
-        <span className="tg-label">{live ? `Using ${n} tools…` : `Used ${n} tools`}</span>
+        <span className="tg-label">{live ? `Using ${n} tool${n === 1 ? "" : "s"}…` : `Used ${n} tool${n === 1 ? "" : "s"}`}</span>
         {est > 0 && <span className="tg-tok" title="Estimated total tokens across these tools">~{fmtTokens(est)} tokens</span>}
       </button>
-      {open && <div className="tool-group-body">{tools.map((it, k) => <ToolCard key={k} it={it} />)}</div>}
+      {open && <div className="tool-group-body">{entries.map((e) => <React.Fragment key={e.i}>{render(e.i)}</React.Fragment>)}</div>}
     </div>
   );
 }
@@ -1116,6 +1243,236 @@ function fmtResetIn(iso?: string | null): string {
   const d = Math.floor(h / 24), hr = h % 24;
   return hr ? `${d}d ${hr}h` : `${d}d`;
 }
+
+const PENDING_TIP = "Applies from your next message";
+
+// #region reauth card (a chat whose plan token died and could not be renewed: sign in again, same plan)
+/** Sign-in card in the chat: log in (new tab), paste the code. The same account keeps its plan id, so the chat stays on the plan. */
+function ReauthCard({ name }: { name: string }) {
+  const [link, setLink] = useState<string | null>(null);
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const run = async (req: () => Promise<any>, ok: (d: any) => void) => {
+    setBusy(true); setErr(null);
+    try { const d = await req(); if (d?.error) setErr(d.error); else ok(d); }
+    catch (e) { console.error("[reauth]", e); setErr(SIGNIN_FAILED); }
+    setBusy(false);
+  };
+  const login = () => {
+    const tab = window.open("", "_blank");
+    void run(() => api.planPost("/signin").then((d) => { if (d?.error) tab?.close(); return d; }), (d) => {
+      if (tab) { tab.opener = null; tab.location.href = d.url; }
+      setLink(d.url);
+    });
+  };
+  const submit = () => void run(() => api.planPost("/signin/code", { code: code.trim() }).then((d) => { if (d?.error) { setLink(null); setCode(""); } return d; }), () => setDone(true));
+  return (
+    <div className="notice notice-error">
+      <span className="notice-ic">!</span>
+      <span className="notice-text">
+        {name} sign-in expired
+        {done ? <> · Signed in</> : !link ? (
+          <> <button className="settings-select" disabled={busy} onClick={login}>{busy ? "Opening" : "Log in"}</button></>
+        ) : (
+          <> <input className="settings-select" value={code} autoComplete="off" spellCheck={false} autoFocus disabled={busy} aria-label="Code" onChange={(e) => setCode(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && code.trim()) submit(); }} />
+          {" "}<button className="settings-select" disabled={busy || !code.trim()} onClick={submit}>{busy ? "Checking" : "Submit"}</button>
+          {" "}<a href={link} target="_blank" rel="noreferrer">Sign-in page</a></>
+        )}
+        {err ? ` · ${err}` : ""}
+      </span>
+    </div>
+  );
+}
+// #endregion
+
+// #region plan (the person's plans and the connect-your-plan sign-in, state from /app/api/plan)
+type PlanInfo = { plans: { id: string; label: string; login?: boolean }[]; plan: string; signin?: "flow" | "token" };
+const SIGNIN_FAILED = "Sign-in failed";
+
+/** One connected plan: its name, editable in place (saved on Enter or leaving the field), and Disconnect. */
+function PlanRow({ plan, busy, onRename, onDisconnect }: { plan: { id: string; label: string; login?: boolean }; busy: boolean; onRename: (id: string, name: string) => void; onDisconnect: (id: string) => void }) {
+  const [draft, setDraft] = useState(plan.label);
+  useEffect(() => setDraft(plan.label), [plan.label]);
+  const save = () => { const n = draft.trim(); if (n && n !== plan.label) onRename(plan.id, n); else setDraft(plan.label); };
+  return (
+    <div className="settings-row">
+      <input className="settings-select settings-name" value={draft} maxLength={40} autoComplete="off" spellCheck={false} disabled={busy} aria-label="Plan name"
+        onChange={(e) => setDraft(e.target.value)} onBlur={save} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
+      {plan.login === false && <span className="settings-row-desc">Sign in again</span>}
+      <button className="settings-select" disabled={busy} onClick={() => onDisconnect(plan.id)}>Disconnect</button>
+    </div>
+  );
+}
+
+/** The plans setting: each connected plan (rename, disconnect), and connecting another: sign-in link, then code, then a name. */
+function PlanSettings({ info, setInfo }: { info: PlanInfo | null; setInfo: (p: PlanInfo) => void }) {
+  const [tok, setTok] = useState("");
+  const [code, setCode] = useState("");
+  const [link, setLink] = useState<string | null>(null);
+  const [blocked, setBlocked] = useState(false); // the browser refused the new tab: the code row offers the link
+  const [added, setAdded] = useState<string | null>(null); // id of the plan just connected, while it is being named
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  if (!info || !info.signin) return null;
+  const connected = info.plans.filter((p) => p.id !== "shared" && p.id !== added);
+  /** Runs one plan request; a body with `error` or a network failure leaves the plans unchanged and shows the message. */
+  const run = async (req: () => Promise<any>, ok: (d: any) => void) => {
+    setBusy(true); setErr(null);
+    try {
+      const d = await req();
+      if (d?.error) setErr(d.error); else ok(d);
+    } catch { setErr(SIGNIN_FAILED); }
+    setBusy(false);
+  };
+  const reset = () => { setTok(""); setCode(""); setLink(null); setAdded(null); setName(""); setErr(null); };
+  /** A plan was connected under a default name: show the name step for it. */
+  const connectedNow = (d: PlanInfo & { added: string }) => {
+    setInfo({ plans: d.plans, plan: d.plan, signin: d.signin });
+    setTok(""); setCode(""); setLink(null); setAdded(d.added); setName("");
+  };
+  const addedLabel = info.plans.find((x) => x.id === added)?.label;
+  const saveName = () => {
+    const n = name.trim();
+    if (!added || !n || n === addedLabel) { reset(); return; }
+    void run(() => api.planRename(added, n), (d) => { setInfo(d); reset(); });
+  };
+  /** Sends the pasted code. A refusal ends that sign-in on the server, so the steps go back to the start. */
+  const submitCode = () => void run(() => api.planPost("/signin/code", { code: code.trim() }).then((d) => { if (d?.error) { setLink(null); setCode(""); } return d; }), connectedNow);
+  /** Opens the authorization page in a new tab. The tab is opened in the click itself so the browser allows it, then pointed at the link. */
+  const login = () => {
+    const tab = window.open("", "_blank");
+    void run(() => api.planPost("/signin").then((d) => { if (d?.error) tab?.close(); return d; }), (d) => {
+      if (tab) { tab.opener = null; tab.location.href = d.url; }
+      setBlocked(!tab); setLink(d.url);
+    });
+  };
+  let steps: React.ReactNode;
+  if (added) {
+    steps = (
+      <div className="settings-row">
+        <span className="settings-row-main"><span className="settings-row-title">Name</span><span className="settings-row-desc">Connected</span></span>
+        <span className="settings-ctl">
+          <input className="settings-select" value={name} maxLength={40} autoComplete="off" spellCheck={false} autoFocus disabled={busy} aria-label="Plan name" placeholder={addedLabel}
+            onChange={(e) => setName(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") saveName(); }} />
+          <button className="settings-select" disabled={busy} onClick={saveName}>Save</button>
+        </span>
+      </div>
+    );
+  } else if (info.signin === "token") {
+    steps = (
+      <div className="settings-row">
+        <span className="settings-row-main"><span className="settings-row-title">Token</span></span>
+        <span className="settings-ctl">
+          <input className="settings-select" type="password" autoComplete="off" spellCheck={false} value={tok} disabled={busy} onChange={(e) => setTok(e.target.value)} placeholder="sk-ant-oat01-…" aria-label="Token" />
+          <button className="settings-select" disabled={busy || !tok.trim()} onClick={() => void run(() => api.planPost("/token", { token: tok }), connectedNow)}>{busy ? "Checking" : "Save"}</button>
+        </span>
+      </div>
+    );
+  } else if (!link) {
+    steps = (
+      <div className="settings-row">
+        <span className="settings-row-main"><span className="settings-row-title">Sign in</span><span className="settings-row-desc">Claude subscription</span></span>
+        <button className="settings-select" disabled={busy} onClick={login}>{busy ? "Opening" : "Log in"}</button>
+      </div>
+    );
+  } else {
+    steps = (
+      <div className="settings-row">
+        <span className="settings-row-main"><span className="settings-row-title">Code</span>{blocked && <a className="settings-row-desc" href={link} target="_blank" rel="noreferrer">Open sign-in page</a>}</span>
+        <span className="settings-ctl">
+          <input className="settings-select" value={code} autoComplete="off" spellCheck={false} autoFocus disabled={busy} onChange={(e) => setCode(e.target.value)} aria-label="Code"
+            onKeyDown={(e) => { if (e.key === "Enter" && code.trim()) submitCode(); }} />
+          <button className="settings-select" disabled={busy || !code.trim()} onClick={submitCode}>{busy ? "Checking" : "Submit"}</button>
+        </span>
+      </div>
+    );
+  }
+  return (
+    <>
+      {connected.length > 0 && <div className="settings-section">Plans</div>}
+      {connected.map((p) => (
+        <PlanRow key={p.id} plan={p} busy={busy}
+          onRename={(id, n) => void run(() => api.planRename(id, n), (d) => setInfo(d))}
+          onDisconnect={(id) => void run(() => api.planDisconnect(id), (d) => setInfo(d))} />
+      ))}
+      <div className="settings-section">Connect a plan</div>
+      {steps}
+      {err && <div className="settings-row"><span className="settings-row-desc settings-row-err">{err}</span></div>}
+    </>
+  );
+}
+// #endregion
+
+// #region ration bar (weekly-limit ration, state from /app/api/ration)
+type RationTrack = { active: boolean; spent: boolean; used: number; allowance: number; remaining: number; nextAtLabel: string | null };
+type RationState = { tracks?: { weekly: RationTrack | null; fable: RationTrack | null } };
+
+/** One ration progress bar: filled part is used / allowance; a connected plan shows its name with no fill. */
+function RationTrackBar({ track, name, own }: { track: RationTrack; name: string; own: string | null }) {
+  const spent = !own && track.spent;
+  const frac = own !== null || !track.allowance ? 0 : Math.min(1, Math.max(0, track.used / track.allowance));
+  const label = own !== null ? own : (spent ? `${name} spent` : `${name} ${track.remaining.toFixed(2)}% left`) + (track.nextAtLabel ? ` · next at ${track.nextAtLabel}` : "");
+  return (
+    <div className={"ration-bar" + (spent ? " spent" : "") + (own !== null ? " own" : "")} role="progressbar" aria-label={name} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(frac * 100)}>
+      <div className="ration-fill" style={{ width: `${spent ? 100 : frac * 100}%` }} />
+      <span className="ration-label">{label}</span>
+    </div>
+  );
+}
+
+type PlanUsage = { name?: string; fiveHour?: { utilization: number | null; resetsAt: string | null } | null; sevenDay?: { utilization: number | null; resetsAt: string | null } | null; error?: string; pending?: boolean };
+const hhmm = (iso: string | null | undefined): string | null => {
+  const t = iso ? Date.parse(iso) : NaN;
+  return isNaN(t) ? null : new Intl.DateTimeFormat("en-GB", { timeZone: "America/Detroit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(t);
+};
+/** The connected plan's own limits: "Name · 5h NN% · Week NN% · resets HH:MM" (the nearer reset, America/Detroit). */
+function PlanLimitsBar({ name, plan }: { name: string; plan: string }) {
+  const [u, setU] = useState<PlanUsage | null>(null);
+  useEffect(() => {
+    const pull = () => fetch("/app/api/plan/usage?plan=" + encodeURIComponent(plan)).then((r) => r.json()).then((d) => setU(d)).catch(() => setU({ error: "Plan limits unavailable" }));
+    pull();
+    const t = setInterval(pull, 30000);
+    return () => clearInterval(t);
+  }, [name, plan]);
+  const pct = (w?: { utilization: number | null } | null) => (w?.utilization != null ? `${Math.round(w.utilization)}%` : null);
+  const resets = [u?.fiveHour?.resetsAt, u?.sevenDay?.resetsAt].filter((x): x is string => !!x).sort((a, b) => Date.parse(a) - Date.parse(b));
+  const parts = [name, u?.fiveHour ? `5h ${pct(u.fiveHour) ?? "-"}` : null, u?.sevenDay ? `Week ${pct(u.sevenDay) ?? "-"}` : null, resets.length ? `resets ${hhmm(resets[0])}` : null].filter(Boolean);
+  const label = u?.error ? `${name} · ${u.error}` : parts.join(" · ");
+  return (
+    <div className="ration-bars">
+      <div className={"ration-bar own" + (u?.error ? " spent" : "")} role="status" aria-label={name}>
+        <span className="ration-label">{label}</span>
+      </div>
+    </div>
+  );
+}
+
+/** The weekly bar, plus the Fable bar while a Fable model is selected and the Fable ration is the tighter one. */
+function RationBar({ fableSelected, own }: { fableSelected: boolean; own: string | null }) {
+  const [s, setS] = useState<RationState | null>(null);
+  useEffect(() => {
+    // A failed poll keeps the last good state; only an explicit empty answer clears it.
+    const pull = () => api.ration().then((d) => { if (d?.tracks) setS(d); else if (d?.active === false) setS(null); }).catch(() => {});
+    pull();
+    const t = setInterval(pull, 30000);
+    return () => clearInterval(t);
+  }, []);
+  const weekly = s?.tracks?.weekly?.active ? s.tracks.weekly : null;
+  const fable = s?.tracks?.fable?.active ? s.tracks.fable : null;
+  const showFable = own === null && fableSelected && !!fable && (!weekly || weekly.remaining > fable.remaining);
+  if (!weekly && !showFable) return null;
+  return (
+    <div className="ration-bars">
+      {weekly && <RationTrackBar track={weekly} name="Ration" own={own} />}
+      {showFable && <RationTrackBar track={fable!} name="Fable ration" own={null} />}
+    </div>
+  );
+}
+// #endregion
 
 
 // Shown while a compaction runs (manual click or the /compact turn). The SDK doesn't expose an
@@ -1204,6 +1561,30 @@ function BusyLine({ phase, detail, since, waiting }: { phase: Phase; detail?: st
 // Thinking indicator. LIVE: "Thinking… 12s · ~340 tokens" ticking each second. When done we hide
 // the standalone indicator (the turn summary under the final reply carries the totals), unless the
 // platform actually exposed the reasoning text — then we show that.
+// Back-to-back finished thinking blocks (a long one then a 1 s one, as the model resumes after a
+// tool result) read as one thought: one row, times added, text joined. Display only: the items keep
+// their own indices, which edit and delete address the store by.
+type ThinkingItem = Extract<Item, { kind: "thinking" }>;
+function thinkingRun(items: Item[], i: number, liveIdx: number): { merged: ThinkingItem; end: number } | null {
+  // Finished = anything but the block still streaming (a reloaded chat's blocks carry no duration).
+  const done = (k: number) => items[k]?.kind === "thinking" && k !== liveIdx;
+  if (!done(i)) return null;
+  let j = i;
+  const parts: ThinkingItem[] = [];
+  while (j < items.length && done(j)) { parts.push(items[j] as ThinkingItem); j++; }
+  if (parts.length < 2) return null;
+  const timed = parts.filter((p) => p.elapsed != null);
+  return {
+    merged: {
+      ...parts[0],
+      text: parts.map((p) => p.text).filter(Boolean).join("\n\n"),
+      elapsed: timed.length ? timed.reduce((a, p) => a + (p.elapsed || 0), 0) : undefined, // no duration known: plain "Thought"
+      tokens: parts.reduce((a, p) => a + (p.tokens || 0), 0) || undefined,
+    },
+    end: j,
+  };
+}
+
 function ThinkingCard({ it, isLast, busy }: { it: Extract<Item, { kind: "thinking" }>; isLast: boolean; busy: boolean }) {
   // Live means: last item, no block_end yet, and the conversation is actually busy. Before the third
   // condition a stale block at the end of a dead turn ticked from its start time forever.
@@ -1277,6 +1658,13 @@ function newId(): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
+// A background task's own name. The SDK reports a finished command as `Background command "X"
+// completed (exit code 0)`, which repeats what the status already says; keep X.
+function taskLabel(t: string): string {
+  const m = /^Background command "([\s\S]*)" (?:completed|failed|was stopped|stopped)[^"]*$/.exec(t || "");
+  return m ? m[1] : t;
+}
+
 const IMG_RE = /\.(png|jpe?g|gif|webp|bmp|heic|heif|svg|avif)$/i;
 // A user turn that carried attachments is stored as "Attached files:\n<path>\n...\n\n<message>".
 // Split it back out so image paths render as thumbnails and the typed message shows on its own.
@@ -1312,23 +1700,21 @@ function SendTicks({ state }: { state: ConvStore["sendState"] }) {
 }
 
 // Images and files the user attached: a photo opens in the full-screen viewer, a file is a download
-// card. Its own component so the viewer's open state lives here, not in the memoized message block.
+// card. The viewer itself renders at the app root (LightboxHost).
 function UserAttachments({ images, files, convId, onOpenArtifact }: { images: string[]; files: string[]; convId: string | null; onOpenArtifact?: (a: Artifact) => void }) {
-  const [light, setLight] = useState<string | null>(null);
   if (!images.length && !files.length) return null;
   return (
     <>
       {images.map((p, k) => {
         const src = downloadUrl(convId, p);
-        return <img key={k} className="msg-img msg-img-zoom" loading="lazy" src={src} alt="attachment" onClick={(e) => { e.stopPropagation(); setLight(src); }} />;
+        return <img key={k} className="msg-img msg-img-zoom" loading="lazy" src={src} alt="attachment" onClick={(e) => { e.stopPropagation(); openLightbox(src); }} />;
       })}
       {files.map((p, k) => <FileCard key={k} href={downloadUrl(convId, p)} name={p.split("/").pop() || p} onOpen={onOpenArtifact ? () => openLocalPath(p, convId, onOpenArtifact) : undefined} />)}
-      {light && <Lightbox src={light} onClose={() => setLight(null)} />}
     </>
   );
 }
 
-function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact, sendStatus, reading, busy, assistantName = "Claude" }: { assistantName?: string; items: Item[]; i: number; busy?: boolean; onAnswer: (askId: string, answer: string) => void; convId: string | null; onMenu?: (x: number, y: number, text: string, kind: "user" | "assistant", i: number, extra?: { link?: string; code?: string }) => void; onOpenArtifact?: (a: Artifact) => void; sendStatus?: ConvStore["sendState"]; reading?: "generating" | "playing" }) {
+function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact, sendStatus, reading, busy, note, onSendNow, assistantName = "Claude" }: { assistantName?: string; items: Item[]; i: number; busy?: boolean; note?: string; onSendNow?: () => void; onAnswer: (askId: string, answer: string) => void; convId: string | null; onMenu?: (x: number, y: number, text: string, kind: "user" | "assistant", i: number, extra?: { link?: string; code?: string }) => void; onOpenArtifact?: (a: Artifact) => void; sendStatus?: ConvStore["sendState"]; reading?: "generating" | "playing" }) {
   const it = items[i];
   // Read-aloud feedback for THIS message: a "generating voice…" spinner from the tap until the first
   // audio actually plays (Kokoro TTS can take a moment), then a subtle "playing" state until it ends.
@@ -1370,10 +1756,11 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
     const { images, files, body } = parseUserText(it.text);
     return (
       <div className="msg">
-        <div className="bubble-user" {...menuBind(body || it.text, "user")}>
+        <div className={"bubble-user" + (it.held ? " held" : "")} {...menuBind(body || it.text, "user")}>
           <UserAttachments images={images} files={files} convId={convId} onOpenArtifact={onOpenArtifact} />
           {body && <div className="bubble-user-text">{ultraSpans(body)}</div>}
         </div>
+        {note && <div className="user-note">{note}{it.held && onSendNow && <> <a href="#" onClick={(e) => { e.preventDefault(); onSendNow(); }}>Send now</a></>}</div>}
         {raPill}
         {(sendStatus === "queued" || sendStatus === "failed") && <div className="send-ticks-row"><SendTicks state={sendStatus} /></div>}
       </div>
@@ -1403,6 +1790,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
     if (isSpawnTabTool(it.name, it.input)) return <><ToolCard it={it} /><SpawnTabButton it={it} convId={convId} /></>;
     return <ToolCard it={it} />;
   }
+  if (it.kind === "reauth") return <ReauthCard name={it.name} />;
   if (it.kind === "notice") {
     if (it.noticeKind === "skill") {
       return (
@@ -1412,11 +1800,11 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
         </div>
       );
     }
-    const icon = it.noticeKind === "peer" ? "⇄" : it.noticeKind === "task" ? "⛭" : "ⓘ";
+    const icon = it.noticeKind === "peer" ? "⇄" : it.noticeKind === "task" ? "⛭" : it.noticeKind === "error" ? "!" : "ⓘ";
     return (
       <div className={"notice notice-" + it.noticeKind} title={it.from ? `from ${it.from}` : undefined}>
         <span className="notice-ic">{icon}</span>
-        <span className="notice-text">{it.noticeKind === "peer" ? (it.from ? `${it.from}: ` : "Agent: ") : ""}{it.text}{it.status ? ` · ${it.status}` : ""}</span>
+        <span className="notice-text">{it.noticeKind === "peer" ? (it.from ? `${it.from}: ` : "Agent: ") : ""}{it.noticeKind === "task" ? taskLabel(it.text) : it.text}{it.status ? ` · ${it.status}` : ""}</span>
       </div>
     );
   }
@@ -1457,7 +1845,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
 // identity, so only the tail re-renders.
 const MessageBlock = React.memo(MessageBlockInner, (a, b) => {
   if (a.busy !== b.busy || a.assistantName !== b.assistantName) return false; // a thinking timer's liveness depends on it
-  if (a.i !== b.i || a.convId !== b.convId || a.sendStatus !== b.sendStatus || a.reading !== b.reading) return false;
+  if (a.i !== b.i || a.convId !== b.convId || a.sendStatus !== b.sendStatus || a.reading !== b.reading || a.note !== b.note) return false;
   if (a.onAnswer !== b.onAnswer || a.onMenu !== b.onMenu || a.onOpenArtifact !== b.onOpenArtifact) return false;
   if (a.items === b.items) return true;
   // isLast (ThinkingCard) and turnFinal both read off the end of the list.
@@ -1494,6 +1882,7 @@ function App() {
   const [board, setBoard] = useState(false); // /app/api/models says this instance has the team to-do board
   const [sketch, setSketch] = useState(false); // ... and the Sketchpad (sketch.tsx)
   const [inventory, setInventory] = useState(false); // ... and the Parts Inventory (inventory.tsx)
+  const [noDelete, setNoDelete] = useState(false); // /app/api/models says chat deletes are turned off
   const [guest, setGuest] = useState(false); // /app/api/models says this is a guest instance: chat only
   const [moreModels, setMoreModels] = useState<Model[]>([]);
   // The CLI's own slash commands and subagents, for the composer's command menu.
@@ -1505,6 +1894,16 @@ function App() {
   const [titleDraft, setTitleDraft] = useState("");
   const [defaultCwd, setDefaultCwd] = useState<string>("");
   const [convs, setConvs] = useState<Conv[]>([]);
+  const projects = useProjects(!guest && !!defaultCwd);
+  const projectPath = projects.project?.path || "";
+  const projectRef = useRef("");
+  projectRef.current = projectPath;
+  const [ranks] = useState(readRanks);
+  useEffect(()=>{
+    let changed=false;
+    for(const c of convs) if(!ranks.has(c.sessionId)){ranks.set(c.sessionId,c.mtime);changed=true}
+    if(changed)saveRanks(ranks);
+  },[convs,ranks]);
   // The visible conversation is a ConvStore (the single owner of its items/SSE/cache); React renders
   // it via useSyncExternalStore and everything below derives from it. Switching = point at another store.
   const [activeStore, setActiveStore] = useState<ConvStore | null>(null);
@@ -1547,6 +1946,16 @@ function App() {
   const provider = providerOf(model, [...models, ...moreModels].find((m) => m.id === model));
   const assistantName = provider === "codex" ? "Codex" : "Claude";
   useEffect(() => { document.body.classList.toggle("provider-codex", provider === "codex"); return () => document.body.classList.remove("provider-codex"); }, [provider]);
+  // The person's plans and selection (the plan a new chat starts on). A failed poll keeps the last good value.
+  const [planInfo, setPlanInfo] = useState<PlanInfo | null>(null);
+  // Pending: a prompt is running and the selection differs from what that prompt runs on. With no
+  // prompt running the selection is what the next message uses, so nothing is pending.
+  const modelPending = busy && isRealConv && !!activeStore!.runModel && canonicalModelId(activeStore!.runModel!, [...models, ...moreModels]) !== model;
+  // The plan the open chat's next message runs on: its own pick, else the selection (new chat, or a chat from before per-chat plans).
+  const activePlan = (isRealConv && activeStore!.plan) || planInfo?.plan || "shared";
+  const planPending = busy && isRealConv && !!activeStore!.runPlan && activeStore!.runPlan !== activePlan;
+  const fableSelected = /fable/i.test(rawModel) || /fable/i.test(model);
+  const ownPlanLabel = activePlan === "shared" ? null : planInfo?.plans.find((p) => p.id === activePlan)?.label ?? "Plan";
   const [input, setInput] = useState<string>(() => { try { return loadDraft(new URLSearchParams(location.search).get("c")); } catch { return ""; } });
   const editChipsRef = useRef(false); // the composer chips came from an edited turn (cleared on chat switch)
   const [attachments, setAttachments] = useState<{ name: string; path: string; isImage?: boolean; preview?: string }[]>([]);
@@ -1572,6 +1981,61 @@ function App() {
     return () => ro.disconnect();
   }, []);
   const [showOlder, setShowOlder] = useState(false); // "Older versions" group inside the picker panel
+  const [wrappedOpen, setWrappedOpen] = useState<boolean>(() => new URLSearchParams(location.search).get("wrapped") === "1");
+  // Wrapped: the season's year comes from the server (wrappedSeason in wrapped.ts), as does whether it was already opened or dismissed.
+  const [wrappedYear, setWrappedYear] = useState<number | null>(null);
+  const [wrapPrompt, setWrapPrompt] = useState(false);
+  const [wrapShow, setWrapShow] = useState(false); // the announcement is on screen (it waits for an empty composer)
+  const wrapSeenHere = useRef(false); // opened, dismissed or put off on this page: never show the prompt again, even if the POST failed
+  const recordWrappedSeen = useCallback((action: "opened" | "dismissed") => {
+    wrapSeenHere.current = true;
+    setWrapPrompt(false);
+    setWrapShow(false);
+    fetch("/app/api/wrapped/seen", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action }) })
+      .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); })
+      .catch((e) => console.error("[wrapped] seen not saved:", e));
+  }, []);
+  useEffect(() => { if (wrappedOpen) recordWrappedSeen("opened"); }, [wrappedOpen, recordWrappedSeen]); // any way of opening it: drawer, prompt, ?wrapped=1
+  useEffect(() => {
+    let dead = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = async () => {
+      try {
+        const r = await fetch("/app/api/wrapped/prompt");
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const j = await r.json() as { year: number; inSeason: boolean; ready: boolean; thin: boolean; seen: boolean };
+        if (dead) return;
+        setWrappedYear(j.year);
+        if (!j.inSeason || j.seen || (j.ready && j.thin)) return; // nothing to offer: stop polling
+        if (j.ready) { if (!wrapSeenHere.current) setWrapPrompt(true); return; }
+      } catch (e) {
+        console.error("[wrapped] prompt check failed:", e);
+        return;
+      }
+      if (!dead) timer = setTimeout(check, 60_000); // the scan is still running: look again in a minute
+    };
+    void check();
+    return () => { dead = true; if (timer) clearTimeout(timer); };
+  }, []);
+  // Never ambush typing: the announcement waits until the composer (and any focused field) holds no text.
+  useEffect(() => {
+    if (!wrapPrompt || wrapShow) return;
+    const clear = () => {
+      if (taRef.current?.value) return false;
+      const a = document.activeElement;
+      return !((a instanceof HTMLInputElement || a instanceof HTMLTextAreaElement) && a.value);
+    };
+    if (clear()) { setWrapShow(true); return; }
+    const t = setInterval(() => { if (clear()) { clearInterval(t); setWrapShow(true); } }, 3000);
+    return () => clearInterval(t);
+  }, [wrapPrompt, wrapShow]);
+  const [planMenuOpen, setPlanMenuOpen] = useState(false);
+  useEffect(() => {
+    const pull = () => api.plan().then((d) => { if (d?.plans) setPlanInfo(d); }).catch(() => {});
+    pull();
+    const t = setInterval(pull, 30000);
+    return () => clearInterval(t);
+  }, []);
   const [updateAvail, setUpdateAvail] = useState(false);
   const [installed] = useState(isStandalone); // home-screen launch: no browser reload button, so we draw one
   const [favorites, setFavorites] = useState<Set<string>>(() => loadFavsLocal()); // seed from cache so it shows instantly + offline
@@ -1588,6 +2052,9 @@ function App() {
   const setTheme = useCallback((t: ThemePref) => { setThemeState(t); try { localStorage.setItem(THEME_LS, t); } catch { /* */ } applyTheme(t); }, []);
   useEffect(() => { applyTheme(theme); if (theme !== "system" || !themeMql) return; const on = () => applyTheme("system"); themeMql.addEventListener?.("change", on); return () => themeMql.removeEventListener?.("change", on); }, [theme]);
   const [connOpen, setConnOpen] = useState(false); // Connections: MCP servers, skills, memory, network
+  const mcpNeedsAuth = useMcpNeedsAuth(connOpen); // red dot on the Connections buttons
+  const connDot = mcpNeedsAuth.length ? " has-dot" : "";
+  const connTitle = mcpNeedsAuth.length ? `Connections · sign-in needed: ${mcpNeedsAuth.map((n) => n.split(":").pop()).join(", ")}` : "Connections (MCP servers, skills, memory, network)";
   // null = still checking, so the row shows a neutral state instead of flashing "off" then "on".
   const [pushOn, setPushOn] = useState<boolean | null>(null);
   const [pushBusy, setPushBusy] = useState(false);
@@ -1596,6 +2063,7 @@ function App() {
   const contextRef = useRef<typeof context>(null); // mirror, so the compact handler can read the pre-compaction context
   useEffect(() => { contextRef.current = context; }, [context]);
   const itemsRef = useRef<Item[]>([]);
+  const [failedConv, setFailedConv] = useState<string | null>(null);
   const [loadingConv, setLoadingConv] = useState(false);
   const [usage5h, setUsage5h] = useState<{ output5h: number; url: string } | null>(null);
   const [subscription, setSubscription] = useState<Subscription>(null);
@@ -1635,6 +2103,8 @@ function App() {
   const [tapToTalk, setTapToTalkState] = useState(() => { try { return localStorage.getItem("ct-voice-ptt") === "1"; } catch { return false; } });
   const setTapToTalk = (v: boolean) => { setTapToTalkState(v); try { localStorage.setItem("ct-voice-ptt", v ? "1" : "0"); } catch { /* */ } };
   const [voiceAvail, setVoiceAvail] = useState(false);
+  // Dictation needs STT only; voice mode also needs TTS. Guests (FTC) get dictation without voice mode.
+  const [dictAvail, setDictAvail] = useState(false);
   const [voices, setVoices] = useState<{ id: string; label: string }[]>([]); // available Kokoro voices
   const [ttsVoice, setTtsVoiceState] = useState<string>(() => { try { return localStorage.getItem("ct-voice-name") || ""; } catch { return ""; } });
   const setTtsVoice = (v: string) => { setTtsVoiceState(v); try { localStorage.setItem("ct-voice-name", v); } catch { /* */ } };
@@ -1687,7 +2157,12 @@ function App() {
   // Rendered-history window. A long conversation holds thousands of blocks; mounting them all is what
   // made opening and typing slow. Render the tail, then grow the window as the user scrolls up —
   // straight from the items already in memory, so it is instant (no fetch) while staying cheap.
-  const [visible, setVisible] = useState(VIS_STEP);
+  // Once reading, keep the first mounted index fixed as new items stream in.
+  const [historyWindow, setHistoryWindow] = useState<{ store: ConvStore | null; start: number } | null>(null);
+  const windowStart = historyWindow?.store === activeStore ? historyWindow.start : null;
+  const setWindowStart = useCallback((start: number) => setHistoryWindow({ store: activeStore, start }), [activeStore]);
+  const firstMounted = Math.min(windowStart ?? Infinity, Math.max(0, items.length - VIS_STEP));
+  const visible = items.length - firstMounted;
   const growAnchor = useRef<{ height: number; top: number } | null>(null); // scroll anchor across a grow
   const highlightRef = useRef<string>(""); // when set, scroll to + flash the first message containing it
   const activeIdRef = useRef<string | null>(null); // latest activeId for stable callbacks (voice)
@@ -1907,19 +2382,36 @@ function App() {
     });
   }, []);
 
+  // The model list and the app settings that ride with it. Loaded once at start; a failed or empty
+  // answer (a slow first probe of the CLI past the timeout, a restart in progress) used to leave the
+  // model menu empty until the app was reloaded, so it retries, and opening an empty menu asks again.
+  const modelsTry = useRef(0);
+  const loadModelsRef = useRef<() => void>(() => {});
+  loadModelsRef.current = () => {
+    api.models().then((d) => {
+      if (!d.models?.length) throw new Error("no models");
+      modelsTry.current = 0;
+      { // Menu: aliases only (latest of each family). Pinned "claude-*" versions go to the Other dialog.
+        const all: Model[] = d.models || [];
+        const quick = all.filter((m) => !m.id.startsWith("claude-"));
+        const pinned = all.filter((m) => m.id.startsWith("claude-"));
+        const seen = new Set(pinned.flatMap((m) => [baseModelId(m.id), m.label]));
+        setModels(quick.length ? quick : all);
+        setMoreModels(quick.length ? [...pinned, ...(d.moreModels || []).filter((m: Model) => !seen.has(baseModelId(m.id)) && !seen.has(m.label))] : d.moreModels || []); } setCommands(d.commands || []); setAgents(d.agents || []); setDefaultCwd(d.defaultCwd || ""); setBoard(!!d.board); setSketch(!!d.sketch); setInventory(!!d.inventory); cwdRef.current = projectRef.current || d.defaultCwd || ""; setVoiceAvail(!!d.voice); setDictAvail(!!d.dictation); setVoices(d.voices || []); if (!localStorage.getItem("ct-voice-name") && d.defaultVoice) setTtsVoiceState(d.defaultVoice);
+      setNoDelete(!!d.noDelete);
+      if (d.guest) { setGuest(true); const saved = localStorage.getItem("ct-app-model") || ""; if (d.models?.[0] && (!saved || /fable/i.test(saved) || !(d.models as Model[]).concat(d.moreModels || []).some((m) => m.id === saved))) setDefaultModel(d.models[0].id); }
+      else { const def = d.defaultModel || d.models?.[0]?.id; if (!localStorage.getItem("ct-app-model") && def) setDefaultModel(def); }
+      // "?voice=1" opens straight into voice mode (the terminal's tab bar links here). Gated on d.voice:
+      // without the services the overlay would come up on a screen that can never hear anything.
+      if (d.voice && new URLSearchParams(location.search).has("voice")) setVoiceOpen(true);
+    }).catch(() => { if (++modelsTry.current <= 6) setTimeout(() => loadModelsRef.current(), 5000); });
+  };
   useEffect(() => {
     // Paint the last cached conversation list INSTANTLY (before any network), so a cold open on a slow
     // or flaky link shows your chats immediately instead of an empty sidebar until the network answers.
     // refreshConvs() then reconciles it. Only fills if we don't already have rows (network won a race).
     void offline.getCachedList<Conv[]>().then((cached) => { if (cached?.length) setConvs((prev) => (prev.length ? prev : cached)); }).catch(() => {});
-    api.models().then((d) => { setModels(d.models || []); setMoreModels(d.moreModels || []); setCommands(d.commands || []); setAgents(d.agents || []); setDefaultCwd(d.defaultCwd || ""); setBoard(!!d.board); setSketch(!!d.sketch); setInventory(!!d.inventory); cwdRef.current = d.defaultCwd || ""; setVoiceAvail(!!d.voice); setVoices(d.voices || []); if (!localStorage.getItem("ct-voice-name") && d.defaultVoice) setTtsVoiceState(d.defaultVoice); if (d.guest) { setGuest(true); const saved = localStorage.getItem("ct-app-model") || ""; if (d.models?.[0] && (!saved || /fable/i.test(saved) || !(d.models as Model[]).concat(d.moreModels || []).some((m) => m.id === saved))) setDefaultModel(d.models[0].id); }
-      else { const def = d.defaultModel || d.models?.[0]?.id; if (!localStorage.getItem("ct-app-model") && def) setDefaultModel(def); }
-      // "?voice=1" opens straight into voice mode. The terminal's tab bar links here so a
-      // voice session is one tap from the terminal rather than open-app-then-find-the-mic.
-      // Gated on d.voice for the same reason the mic button is: without the services the
-      // overlay would come up on a screen that can never hear anything.
-      if (d.voice && new URLSearchParams(location.search).has("voice")) setVoiceOpen(true);
-    }).catch(() => {});
+    loadModelsRef.current();
     refreshConvs();
     refreshFavs();
     syncReads();
@@ -2111,8 +2603,12 @@ function App() {
   }, []);
   const flushCompactRef = useRef<(target?: ConvStore) => void>(() => {}); // assigned once the stores/hooks are wired
 
-  // PWA update check: poll the server build id; if it changed since load, offer a reload.
-  // Content-hashed assets + no-store index mean the reload gets everything fresh.
+  // PWA auto-update: the page always runs the current build. The baseline is the build this page
+  // actually runs (the hash in its own main-<hash>.js tag), not the first poll: the service worker
+  // serves a cached shell first, so a page can start on an old build while the server is already
+  // on a new one. A first poll as baseline hid exactly that case (2026-11-22: a Firefox tab ran the
+  // 11-11 build for hours and its turns lost the human mark). Any mismatch reloads at once, unless
+  // there is an unsent draft; then the toast shows and the next check reloads once the box is empty.
   useEffect(() => {
     // Baseline is the build this page is actually running, read from its own bundle URL
     // (main-<build>.js, the same id as version.txt). Seeding it from the first poll instead
@@ -2121,25 +2617,23 @@ function App() {
     const own = document.querySelector<HTMLScriptElement>('script[src*="/app/assets/main-"]')?.src.match(/main-([A-Za-z0-9]+)\.js/)?.[1];
     let baseline: string | null = own || null;
     let stop = false;
-    const check = async (foreground = false) => {
+    const check = async () => {
       try {
         const v = (await (await fetch("/app/api/version", { cache: "no-store" })).text()).trim();
-        if (!v) return;
+        if (!v || v === "dev") return;
         if (baseline === null) { baseline = v; return; }
         if (v !== baseline) {
-          // Cache the NEW build's shell + assets NOW (before the reload) so the post-update launch is
-          // offline-safe too, not just the build we loaded with.
+          console.info("[update] build", baseline, "->", v);
+          if (!(taRef.current?.value || "").trim()) { void hardRefresh(); return; }
+          // Cache the NEW build's shell + assets now, so the reload after the draft is sent is offline-safe.
           try { navigator.serviceWorker?.ready.then((reg) => (reg.active || navigator.serviceWorker.controller)?.postMessage({ type: "ct-precache" })).catch(() => {}); } catch { /* */ }
-          // On returning to the foreground (app was backgrounded/asleep), auto-update immediately —
-          // unless there's an unsent draft, in which case just offer the reload toast.
-          if (foreground && !(taRef.current?.value || "").trim()) { void hardRefresh(); return; }
           setUpdateAvail(true);
         }
       } catch { /* offline / transient — ignore */ }
     };
     check();
     const iv = setInterval(() => { if (!stop) check(); }, 60_000);
-    const onVis = () => { if (document.visibilityState === "visible") void check(true); }; // check the moment it's reopened
+    const onVis = () => { if (document.visibilityState === "visible") void check(); }; // check the moment it's reopened
     document.addEventListener("visibilitychange", onVis);
     return () => { stop = true; clearInterval(iv); document.removeEventListener("visibilitychange", onVis); };
   }, []);
@@ -2218,7 +2712,7 @@ function App() {
     root.querySelectorAll(".chat-find-hit").forEach(n => n.classList.remove("chat-find-hit"));
     if (!findOpen || !findQuery.trim()) { setFindCount(0); return; }
     stickBottom.current = false; forceBottom.current = false;
-    if (visible < items.length) { setVisible(items.length); return; }
+    if (visible < items.length) { setWindowStart(0); return; }
     const query = findQuery.trim().toLowerCase();
     const matches = Array.from(root.querySelectorAll(".thread > *")).filter(n => (n.textContent || "").toLowerCase().includes(query));
     setFindCount(matches.length);
@@ -2238,36 +2732,32 @@ function App() {
       for (const n of Array.from(el.querySelectorAll(".thread > *"))) { if ((n.textContent || "").toLowerCase().includes(q)) { found = n; break; } }
       // A search hit can live above the mounted window. Mount the rest and let this effect run again
       // (keeping the pending highlight) rather than silently falling through to the bottom.
-      if (!found && visible < items.length) { setVisible(items.length); return; }
+      if (!found && visible < items.length) { setWindowStart(0); return; }
       highlightRef.current = "";
       if (found) { (found as HTMLElement).scrollIntoView({ block: "center" }); found.classList.add("hl-flash"); const f = found; setTimeout(() => f.classList.remove("hl-flash"), 2200); }
       else el.scrollTop = el.scrollHeight;
       return;
     }
-    if (forceBottom.current) { forceBottom.current = false; stickBottom.current = true; setAtBottom(true); el.scrollTop = el.scrollHeight; requestAnimationFrame(() => { el.scrollTop = el.scrollHeight; }); return; }
+    if (forceBottom.current) { forceBottom.current = false; stickBottom.current = true; setAtBottom(true); el.scrollTop = el.scrollHeight; requestAnimationFrame(() => { if (stickBottom.current) el.scrollTop = el.scrollHeight; }); return; }
     // Follow new content ONLY while the user is parked at the bottom. The moment they scroll up to
     // read, stickBottom goes false (see onThreadScroll) and we stop yanking them back down.
     if (stickBottom.current) el.scrollTop = el.scrollHeight;
   }, [items, busy, compacting, visible]);
 
-  // Track whether the user is at the bottom. Programmatic scroll-to-bottom lands here too and
-  // (correctly) re-sticks; scrolling up to read un-sticks and shows the jump-to-latest button.
+  const growHistory = useCallback((el: HTMLElement) => {
+    if (!firstMounted || growAnchor.current) return;
+    growAnchor.current = { height: el.scrollHeight, top: Math.max(0, el.scrollTop) };
+    setWindowStart(Math.max(0, firstMounted - VIS_STEP));
+  }, [firstMounted, setWindowStart]);
+
   const onThreadScroll = useCallback(() => {
     const el = scrollRef.current; if (!el) return;
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     stickBottom.current = near;
-    setAtBottom((v) => (v === near ? v : near));
-    // Approaching the top of the mounted window: pull in the previous chunk. The data is already
-    // here, so this only mounts more blocks. Record the scroll geometry first — the new blocks are
-    // prepended, and without re-anchoring below the viewport would jump backwards.
-    if (el.scrollTop < 400) {
-      setVisible((v) => {
-        if (v >= (activeStoreRef.current?.items.length ?? 0)) return v;
-        if (!growAnchor.current) growAnchor.current = { height: el.scrollHeight, top: el.scrollTop };
-        return v + VIS_STEP;
-      });
-    }
-  }, []);
+    setAtBottom(near);
+    if (el.scrollTop < 400) growHistory(el);
+    else if (!near && windowStart === null) setWindowStart(firstMounted);
+  }, [growHistory, windowStart, firstMounted, setWindowStart]);
   // Scroll to a subagent's card and flash it. Mirrors the search-hit jump: a card can sit above the
   // mounted window, so mount the rest and retry on the next frame rather than silently doing nothing.
   const jumpToAgent = useCallback((id: string) => {
@@ -2279,34 +2769,31 @@ function App() {
     };
     const el = find();
     if (el) { go(el); return; }
-    setVisible(items.length);                       // card is above the mounted tail -> mount it all
+    setWindowStart(0);                       // card is above the mounted tail -> mount it all
     requestAnimationFrame(() => { const e2 = find(); if (e2) go(e2); });
-  }, [items.length]);
+  }, [items.length, setWindowStart]);
 
   const jumpToLatest = useCallback(() => {
     const el = scrollRef.current; if (!el) return;
     stickBottom.current = true; setAtBottom(true); el.scrollTop = el.scrollHeight;
   }, []);
 
-  // Keep the reading position fixed across a window grow: the blocks mounted above added height, so
-  // shift scrollTop by exactly that much. Runs before paint, so the user never sees the jump.
+  // A whole batch can merge into one existing tool or thinking group. In
+  // that case scrollTop stays zero and the browser has no more scroll events
+  // to give us. Keep growing one frame at a time until there is room to scroll.
   useLayoutEffect(() => {
     const el = scrollRef.current; if (!el) return;
     const a = growAnchor.current;
-    if (a) {
-      growAnchor.current = null;
-      const delta = el.scrollHeight - a.height;
-      if (delta > 0) el.scrollTop = a.top + delta;
-      return;
-    }
-    // The window can be shorter than the viewport (short blocks), and then no scroll event can ever
-    // fire to grow it — the user would be stranded with no way to reach the earlier history. Top it
-    // up until it overflows. Bounded: each pass adds a step and stops at the full list.
-    if (visible < items.length && el.scrollHeight <= el.clientHeight) setVisible((v) => v + VIS_STEP);
-  }, [visible, items]);
+    growAnchor.current = null;
+    if (a && !stickBottom.current) el.scrollTop = a.top + el.scrollHeight - a.height;
+    if (!firstMounted || el.scrollTop >= 400) return;
+    const frame = requestAnimationFrame(() => {
+      if (el.scrollTop < 400 && el.clientHeight > 0) growHistory(el);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [firstMounted, growHistory, activeId]);
 
-  // A different conversation starts from the tail again (and drops the old one's mounted blocks).
-  useEffect(() => { setVisible(VIS_STEP); growAnchor.current = null; }, [activeId]);
+  useLayoutEffect(() => { setHistoryWindow(null); growAnchor.current = null; }, [activeStore]);
 
   // App-level hooks the stores call: URL + list refresh when a new chat gets its real id, sidebar
   // reorder when a turn finishes, the voice tap + stall clock on every ACTIVE-store event, and the
@@ -2314,6 +2801,11 @@ function App() {
   useEffect(() => {
     manager.hooks = {
       onInit: (store, sid, previousId) => {
+        if (!sid) return;
+        // A replayed init on reconnect is not a new conversation or a send.
+        if (!previousId) return;
+        ranks.set(sid,ranks.get(previousId) ?? ranks.get(sid) ?? Date.now());
+        ranks.delete(previousId);saveRanks(ranks);
         setConvs(cs => {
           const old = cs.find(c => c.sessionId === previousId || c.sessionId === sid);
           const first = store.items.find(it => it.kind === "user");
@@ -2323,6 +2815,7 @@ function App() {
         if (store === activeStoreRef.current) { activeIdRef.current = sid; history.replaceState(null, "", `/app?c=${sid}`); }
         setTimeout(refreshConvs, 400);
       },
+      onList: refreshConvs,
       onResult: () => setTimeout(refreshConvs, 500),
       onEvent: (store, e) => {
         // Release messages typed during THIS store's compaction, before the active-store guard below:
@@ -2392,9 +2885,9 @@ function App() {
       for (const { store: s, text } of take) {
         const cid = newId();
         s.addOptimisticUser(text, cid); // now renders below the compaction divider (card already applied)
-        const body = { text, cid, resume: s.id.startsWith("new-") ? undefined : s.id, model: (s.id.startsWith("new-") ? modelRef.current : s.model) || undefined, cwd: cwdRef.current || undefined , settings: startSettings(s) };
-        try { if (s.connected) await api.send({ id: s.id, text, cid }); else { const r = await api.start(body); if (r?.id) { manager.rebind(s, r.id); s.connect(false); } } }
-        catch { await offline.enqueueSend(body); void refreshQueue(); }
+        const body = { text, cid, resume: s.id.startsWith("new-") ? undefined : s.id, model: (s.id.startsWith("new-") ? modelRef.current : s.model) || undefined, cwd: s.cwd || cwdRef.current || undefined , settings: startSettings(s) };
+        try { if (s.connected) await api.send({ id: s.id, text, cid }); else { const r = await api.start(body); if (r?.id) { manager.rebind(s, r.id); s.connect(false); } else if (r?.error) s.sendRefused(String(r.error)); } }
+        catch { await offline.enqueueSend(Object.assign({},body,{tz:clientTz()})); void offline.requestBackgroundSync(); void refreshQueue(); }
       }
     })();
   };
@@ -2416,6 +2909,7 @@ function App() {
     }
     const switching = activeIdRef.current !== id; // a real switch (not a same-conv reconnect/reload)
     const s = manager.ensure(id);
+    if (!s.cwd) s.cwd=convsRef.current.find(c=>c.sessionId===id)?.cwd || null;
     if (!s.model) s.model = convsRef.current.find((c) => c.sessionId === id)?.model || null;
     setActiveStore(s); activeStoreRef.current = s;
     activeIdRef.current = id;
@@ -2440,13 +2934,17 @@ function App() {
     // with no network at all. Done before the fetch below so the screen is complete immediately.
     if (activeStoreRef.current === s) {
       const parked = await offline.takePendingEvents(id).catch(() => null);
-      if (parked && activeStoreRef.current === s) {
+      if (parked && activeStoreRef.current === s && (!s.items.length || !s.evCount || s.evDirty)) {
+        void offline.clearPendingEvents(id);
+      } else if (parked && activeStoreRef.current === s) {
         s.applyDelta(parked.events as AppEvent[], parked.evCount);
         s.flushCache();                          // persist the folded result before dropping the parked copy
         void offline.clearPendingEvents(id);
       }
     }
-    if (!navigator.onLine) { if (!s.items.length) s.showItems([{ kind: "assistant", text: "_This conversation isn't cached for offline viewing._" }]); return; }
+    if (activeStoreRef.current !== s) return;
+    if (!navigator.onLine) { if (!s.items.length) setFailedConv(id); setLoadingConv(false); return; }
+    setFailedConv(null);
     if (!resync) setLoadingConv(true);
     try {
       // A cursor with no messages behind it (cache lost its items) would fold an empty delta onto nothing
@@ -2455,10 +2953,11 @@ function App() {
       // stream have none, so a store holding any of those loads in full.
       const missingIds = s.items.some((x) => x.kind === "user" && !x.midTurn && !(x as { uuid?: string }).uuid);
       const useDelta = s.evCount > 0 && !s.evDirty && s.items.length > 0 && !missingIds;
-      const d = await api.conversation(id, useDelta ? s.evCount : 0);
+      const d = await openConversation(id, useDelta ? s.evCount : 0);
       if (d.model) s.model = d.model;
       else for (const e of (d.events || []) as AppEvent[]) if (e.t === "init" || e.t === "model") s.model = e.model;
       if (activeStoreRef.current !== s) return; // user switched away while we fetched
+      s.adoptModel(d);
       // Delta path: the server only sent what we were missing, so fold it instead of rebuilding. Skips
       // reconcile entirely, which is safe because appending can't discard local state the way a full
       // replace can. `delta:false` (no cursor, or a cursor the server couldn't honour) falls through to
@@ -2470,16 +2969,17 @@ function App() {
         return;
       }
       const serverItems: Item[] = foldEvents(d.events || [], [], s.model);
+      if (!serverItems.length && !d.pendingAsks?.length) throw new Error("Empty conversation snapshot");
       // A live conversation blocked on an ask_user: the transcript's ask id can't unblock the tool, so
       // swap any unanswered asks for the server's real pending asks.
       if (d.live && Array.isArray(d.pendingAsks) && d.pendingAsks.length) {
         for (let i = serverItems.length - 1; i >= 0; i--) if (serverItems[i].kind === "ask" && (serverItems[i] as any).answered === undefined) serverItems.splice(i, 1);
         for (const a of d.pendingAsks) serverItems.push({ kind: "ask", askId: a.askId, question: a.question, options: a.options || [], multiSelect: a.multiSelect, allowText: a.allowText, email: a.email });
       }
-      s.reconcile(serverItems, { busy: !!d.busy, cwd: d.cwd || defaultCwd, evCount: d.evTotal });
+      s.reconcile(serverItems, { busy: !!d.busy, cwd: d.cwd || defaultCwd, evCount: d.evTotal, epoch: d.epoch, seq: d.seq, partial: !!d.partial });
       if (d.live) s.connect(true); // stream follow-up events; connect() is a no-op if already connected
     } catch {
-      if (!s.items.length && activeStoreRef.current === s) s.showItems([{ kind: "assistant", text: "_This conversation isn't cached for offline viewing._" }]);
+      if (activeStoreRef.current === s && (!s.items.length || !resync)) setFailedConv(id);
     } finally { if (activeStoreRef.current === s) setLoadingConv(false); }
   }, [defaultCwd]);
 
@@ -2490,24 +2990,36 @@ function App() {
   // pull the list once a minute while visible so renames, deletes and reordering show up too.
   useEffect(() => {
     let last = 0;
-    const resync = () => {
+    // Focus coming back from one of our own iframes (the artifact preview) is not a return to the
+    // app. Reloading the thread on it replaced the cards between mousedown and click, so a second
+    // artifact would not open and the card hover flickered. A window focus counts only after a blur
+    // that really left the page: document.hasFocus() stays true while focus is inside our iframe.
+    // (Firefox fires no window blur at all when focus enters the iframe, only the focus on the way
+    // back, so the old "was the iframe active at blur" check never armed there.)
+    let away = false;
+    const onBlur = () => { setTimeout(() => { away = !document.hasFocus(); }, 0); };
+    const resync = (ev?: Event) => {
+      if (ev?.type === "focus" && !away) return;
+      away = false;
       if (document.visibilityState !== "visible" || !navigator.onLine) return;
       const now = Date.now();
       if (now - last < 3000) return; // visibilitychange and focus fire together
       last = now;
       refreshConvs();
+      syncReads(); // chats read on another device while this one slept (a resumed PWA never reloads)
       const id = activeIdRef.current;
       if (id && !id.startsWith("new-") && !id.startsWith("pending-")) void loadConv(id, undefined, { resync: true });
     };
     document.addEventListener("visibilitychange", resync);
     window.addEventListener("focus", resync);
-    const iv = setInterval(() => { if (document.visibilityState === "visible" && navigator.onLine) refreshConvs(); }, 60_000);
-    return () => { document.removeEventListener("visibilitychange", resync); window.removeEventListener("focus", resync); clearInterval(iv); };
-  }, [refreshConvs, loadConv]);
+    window.addEventListener("blur", onBlur);
+    const iv = setInterval(() => { if (document.visibilityState === "visible" && navigator.onLine) { refreshConvs(); syncReads(); } }, 60_000);
+    return () => { document.removeEventListener("visibilitychange", resync); window.removeEventListener("focus", resync); window.removeEventListener("blur", onBlur); clearInterval(iv); };
+  }, [refreshConvs, loadConv, syncReads]);
 
   loadConvRef.current = loadConv;
   useEffect(() => { setOpenConversation((id) => { void loadConv(id); }); return () => setOpenConversation(null); }, [loadConv]);
-  const newChat = () => { setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; setAttachments([]); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; history.replaceState(null, "", "/app"); setDrawer(false); taRef.current?.focus(); };
+  const newChat = () => { setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; setAttachments([]); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = projectRef.current || defaultCwd; history.replaceState(null, "", "/app"); setDrawer(false); taRef.current?.focus(); };
   newChatRef.current = newChat;
   // View a queued (offline) new chat immediately — show its message + a note, without waiting for it
   // to drain into a real conversation. A pending- store never caches or connects.
@@ -2535,22 +3047,23 @@ function App() {
     s.connect(false);                           // stream the reply in rather than waiting for a poll
   };
 
-  const drainQueueUI = useCallback(async () => {
+  const drainQueueUI = useCallback(() => withSendQueue(async () => {
     const q = await offline.getQueue();
-    if (!q.length) return;
+    if (!q.length) { await refreshQueue(); return; }
     let lastId: string | null = null;
     for (const it of q.sort((a, b) => a.createdAt - b.createdAt)) {
       try {
-        const r = await api.start(it.body);
+        const r = await replaySend(it.body,clientTz());
         if (it.qid != null) await offline.removeQueued(it.qid);
         if (r?.id) { lastId = r.id; settleQueued(it.body, r.id); }
+        else if (r?.error) ((it.body.resume ? manager.get(it.body.resume) : null) || manager.findQueuedNewChat(it.body.text))?.sendRefused(String(r.error));
       } catch { break; } // dropped offline again — leave the rest queued
     }
     await refreshQueue();
     refreshConvs();
     // reconnect the active conversation's stream so a drained message's reply streams in live
     if (lastId && (lastId === activeIdRef.current || activeIdRef.current === null)) { const s = manager.ensure(lastId); setActiveStore(s); activeStoreRef.current = s; activeIdRef.current = lastId; s.connect(false); }
-  }, [refreshConvs, refreshQueue]);
+  }), [refreshConvs, refreshQueue]);
 
   const drainingRef = useRef(false);
   useEffect(() => {
@@ -2632,18 +3145,20 @@ function App() {
     // when the server assigns one). addOptimisticUser renders the turn + flips busy immediately.
     let s = activeStoreRef.current;
     const isNewChat = !s || s.id.startsWith("pending-");
-    if (isNewChat) { s = manager.ensure("new-" + Date.now().toString(36) + Math.floor(performance.now())); setActiveStore(s); activeStoreRef.current = s; }
+    if (isNewChat) { s = manager.ensure("new-" + Date.now().toString(36) + Math.floor(performance.now())); s.cwd=cwdRef.current; setActiveStore(s); activeStoreRef.current = s; }
     // During compaction, hold the message ENTIRELY (no optimistic render yet). flushCompact renders +
     // sends it once the compact card is in place, so it lands BELOW the compaction divider, not above.
     if (s!.compacting && !s!.id.startsWith("new-")) { compactQueue.current.push({ store: s!, text }); return s!.id; }
     // Stable client id so a redelivery (offline queue OR a timeout requeue) is deduped server-side
     // instead of posting the same turn twice, and so the server's echo of this turn matches it exactly.
     const cid = newId();
+    ranks.set(s!.id,Date.now());saveRanks(ranks);
+    if (!isNewChat) setConvs(cs=>[...cs]);
     if (isNewChat) setConvs(cs => [{ sessionId: s!.id, title: chatTitle(text), cwd: cwdRef.current || null, model: modelRef.current || undefined, mtime: Date.now() }, ...cs]);
     s!.addOptimisticUser(text, cid); // renders the turn, flips busy, sets sendState "sending"
-    const body = { text, cid, resume: s!.id.startsWith("new-") ? undefined : s!.id, model: (s!.id.startsWith("new-") ? modelRef.current : s!.model) || undefined, cwd: cwdRef.current || undefined, voice: opts?.voice || undefined , settings: startSettings(s!) };
+    const body = { text, cid, resume: s!.id.startsWith("new-") ? undefined : s!.id, model: (s!.id.startsWith("new-") ? modelRef.current : s!.model) || undefined, plan: s!.plan || undefined, cwd: s!.cwd || cwdRef.current || undefined, voice: opts?.voice || undefined , settings: startSettings(s!) };
     const queue = async () => {
-      await offline.enqueueSend(body); offline.requestBackgroundSync(); offline.queueCount().then(setQueued);
+      await offline.enqueueSend(Object.assign({},body,{tz:clientTz()})); void offline.requestBackgroundSync(); offline.queueCount().then(setQueued);
       // A chat STARTED offline has no server id yet, so it wouldn't show anywhere. Drop a local
       // placeholder into the sidebar, flagged pending, so it's visible + clearly "waiting to send".
       if (isNewChat) {
@@ -2659,15 +3174,22 @@ function App() {
       // "sending" forever. A redelivery is deduped by cid, so the timeout can't double-send.
       if (s!.connected && !s!.id.startsWith("new-")) { await withTimeout(api.send({ id: s!.id, text, cid })); if (s!.sendState === "sending") s!.setSendState("delivered"); return s!.id; }
       const r = await withTimeout(api.start(body));
-      if (r?.id) { manager.rebind(s!, r.id); activeIdRef.current = r.id; s!.connect(false); if (s!.sendState === "sending") s!.setSendState("delivered"); return r.id; }
-      s!.setBusy(false); return null;
+      if (r?.id) {
+        // The chat exists from this answer on: its address and its sidebar row do not wait for the process to start.
+        manager.rebind(s!, r.id);
+        if (s === activeStoreRef.current) { activeIdRef.current = r.id; history.replaceState(null, "", `/app?c=${r.id}`); }
+        refreshConvs();
+        s!.connect(false); if (s!.sendState === "sending") s!.setSendState("delivered"); return r.id;
+      }
+      if (r?.error) s!.sendRefused(String(r.error)); else s!.setBusy(false);
+      return null;
     } catch { await queue(); return null; } // network died / timed out mid-send -> queue for reconnect
   }, []);
 
   const doSend = async () => {
     if (uploadingRef.current) return;
     const raw = input.trim();
-    if (!raw && !attachments.length) return; // busy is allowed: the turn queues (processed after the current one)
+    if (!raw && !attachments.length) return; // Codex can accept follow-ups during the current turn
     let text = raw;
     if (attachments.length) text = "Attached files:\n" + attachments.map((a) => a.path).join("\n") + (raw ? "\n\n" + raw : "");
     // Clear THIS conversation's saved draft now, keyed by the id we're sending FROM (null = new chat).
@@ -2731,7 +3253,7 @@ function App() {
       if (done) { try { ta.setSelectionRange(caret, caret); } catch { /* */ } }
     });
   }, []);
-  const dictation = useDictation({ onText: onDictText, tidy: dictTidy, enabled: voiceAvail });
+  const dictation = useDictation({ onText: onDictText, tidy: dictTidy, enabled: voiceAvail || dictAvail });
   const toggleDictation = () => {
     if (dictation.active) { dictation.stop(); return; }
     const ta = taRef.current;
@@ -2994,6 +3516,19 @@ function App() {
     return commands.filter(hit).sort((a, b) => Number(b.name.toLowerCase().startsWith(q)) - Number(a.name.toLowerCase().startsWith(q)));
   }, [commands, cmdFilter]);
 
+  /** Picks a plan: for the open chat from its next message, and as the plan new chats start on. An error leaves both as they were. */
+  const onPickPlan = async (id: string) => {
+    setPlanMenuOpen(false);
+    if (id === activePlan) return;
+    const s = activeStoreRef.current, real = !!s && !s.id.startsWith("new-") && !s.id.startsWith("pending-");
+    try {
+      const d = await api.planPost("", { plan: id, ...(real ? { id: s!.id } : {}) });
+      if (!d?.plans) return;
+      setPlanInfo(d);
+      if (real) { s!.plan = id; s!.signal(); }
+    } catch { /* the next poll shows the real selection */ }
+  };
+
   const startRename = () => { if (!activeId) return; setTitleDraft(convs.find((c) => c.sessionId === activeId)?.title || ""); setEditingTitle(true); };
   const saveTitle = async () => {
     const t = titleDraft.trim();
@@ -3170,17 +3705,27 @@ function App() {
   const effortBtnLabel = activeUltra ? ultraName(activeUltra) : effortLevels.length === 0 ? "Effort" : activeEffort ? effortName(activeEffort) : "Auto";
   const modelBtnLabel = effortLevels.length > 0 ? `${modelBtnName} · ${effortBtnLabel}` : modelBtnName; // the desktop taskbar still shows both
   const ftcGuest = guest && /^ftc\./.test(location.hostname); // the two FTC team logins share one cap per team
+  // The line under a held message (what it waits for and what it will run on, from the picks as they
+  // are now) and under one that was held (what it ran on). The plan is named only to a person with one.
+  const shortModel = (id: string) => { const all = [...models, ...moreModels]; const l = all.find((m) => m.id === canonicalModelId(id, all))?.label || prettyModel(id); return l.replace(/\s*\([^)]*\)\s*$/, "").trim() || l; };
+  const planLabelOf = (id: string) => planInfo?.plans.find((p) => p.id === id)?.label || (id === "shared" ? "Shared" : "Plan");
+  const hasPlans = !!planInfo && planInfo.plans.length > 1;
+  const heldOn = [modelPending ? modelBtnName : null, planPending ? planLabelOf(activePlan) : null].filter(Boolean).join(" · ");
+  const heldNote = "Held until this answer finishes" + (heldOn ? ", then runs on " + heldOn : "") + ".";
+  const ranNotes = items.map((it) => (it.kind === "user" && it.ranOn ? "Ran on " + shortModel(it.ranOn.model) + (hasPlans ? " · " + planLabelOf(it.ranOn.plan) : "") : "")).join("\n");
+  const sendHeldNow = useCallback(() => { const s = activeStoreRef.current; if (s) void api.interrupt(s.id); }, []);
 
   // sidebar grouping — favorites pulled into their own section, the rest grouped by recency
-  const favConvs = useMemo(() => convs.filter((c) => favorites.has(c.sessionId)).sort((a, b) => b.mtime - a.mtime), [convs, favorites]);
+  const visibleConvs=useMemo(()=>rankChats(convs.filter(c=>belongs(c,projectPath,projects.config.assigned)),ranks),[convs,projectPath,projects.config,ranks]);
+  const favConvs = useMemo(() => visibleConvs.filter(c=>favorites.has(c.sessionId)), [visibleConvs, favorites]);
   const groups = useMemo(() => {
     const g: { label: string; items: Conv[] }[] = [];
-    for (const c of convs) {
+    for (const c of visibleConvs) {
       if (favorites.has(c.sessionId)) continue;
-      const l = groupLabel(c.mtime); let last = g[g.length - 1]; if (!last || last.label !== l) { last = { label: l, items: [] }; g.push(last); } last.items.push(c);
+      const l = groupLabel(c.rank); let last = g[g.length - 1]; if (!last || last.label !== l) { last = { label: l, items: [] }; g.push(last); } last.items.push(c);
     }
     return g;
-  }, [convs, favorites]);
+  }, [visibleConvs, favorites]);
 
   // Per-conversation status for the sidebar dot: queued > thinking > waiting-for-input > unread.
   // True when this conversation's activity is coming from a TERMINAL tab rather than the app, so the
@@ -3215,7 +3760,7 @@ function App() {
     return (
       <div key={c.sessionId} className={"conv-item" + (c.sessionId === activeId ? " active" : "")} title={c.title} onClick={() => loadConv(c.sessionId, search.trim() || undefined)} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
         {status
-          ? <span className={"conv-status " + status + (convIsTerminal(c) ? " terminal" : "")} title={STATUS_LABEL[status]} aria-label={STATUS_LABEL[status]} />
+          ? <span className={"conv-status " + status + ((c.provider || providerOf(c.model)) === "codex" ? " p-codex" : " p-claude") + (convIsTerminal(c) ? " terminal" : "")} title={STATUS_LABEL[status]} aria-label={STATUS_LABEL[status]} />
           : <svg className="conv-ic" width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M21 11.5a8.5 8.5 0 0 1-9 8.32 8.5 8.5 0 0 1-3.6-.8L3 20l1.3-3.9A8.5 8.5 0 1 1 21 11.5z" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>}
         <span className={"conv-title" + (status === "unread" ? " unread" : "")}>{c.title}</span>
         {statuses[c.sessionId]?.busy && <Elapsed since={statuses[c.sessionId]?.since} />}
@@ -3226,11 +3771,32 @@ function App() {
     );
   };
 
+  // Streaming the active answer does not change the conversation list.
+  const sidebarRows = useMemo(() => search.trim() ? null : (
+    <>
+      {favConvs.length > 0 && (
+        <div>
+          <div className="conv-group-label">Favorites</div>
+          {favConvs.map(renderConv)}
+        </div>
+      )}
+      {groups.map((g) => (
+        <div key={g.label}>
+          <div className="conv-group-label">{g.label}</div>
+          {g.items.map(renderConv)}
+        </div>
+      ))}
+      {!visibleConvs.length && <div className="conv-group-label">No chats in this view yet</div>}
+      {hasMore && <div className="conv-group-label conv-more" onClick={loadMoreConvs}>Load more…</div>}
+    </>
+  ), [search, favConvs, groups, visibleConvs, hasMore, loadMoreConvs, activeId, favorites,
+      statuses, queuedIds, readTick, viewPending, loadConv, toggleFav]);
+
   // search view: instant client title matches + server content matches (dedup the ones already title-matched)
   const q = search.trim();
-  const titleMatches = q ? convs.filter((c) => (c.title || "").toLowerCase().includes(q.toLowerCase())) : [];
+  const titleMatches = q ? visibleConvs.filter((c) => (c.title || "").toLowerCase().includes(q.toLowerCase())) : [];
   const titleIds = new Set(titleMatches.map((c) => c.sessionId));
-  const contentMatches = searchHits.filter((h) => !titleIds.has(h.sessionId));
+  const contentMatches = searchHits.filter((h) => belongs(h,projectPath,projects.config.assigned) && !titleIds.has(h.sessionId));
 
   // The thread is built here, memoised, so that typing in the composer (which re-renders App on every
   // keystroke) does not rebuild or reconcile it: React skips a subtree whose element is referentially
@@ -3238,29 +3804,50 @@ function App() {
   // it. Blocks before the window are not mounted at all; scrolling up grows it from memory.
   const sendState = activeStore?.sendState ?? null;
   const threadNodes = useMemo(() => {
+    const ranNoteAt = ranNotes.split("\n");
     const nodes: React.ReactNode[] = [];
     // Plain tools collapse into an accordion; subagent/workflow (Task) tools stay standalone
     // (rich activity card); TodoWrite is hidden here (the pinned checklist replaces it).
     const isPlainTool = (t: Item) => t.kind === "tool" && !isAgentTool((t as Extract<Item, { kind: "tool" }>).name, (t as Extract<Item, { kind: "tool" }>).input) && !isTodoTool((t as Extract<Item, { kind: "tool" }>).name) && !isSpawnTabTool((t as Extract<Item, { kind: "tool" }>).name, (t as Extract<Item, { kind: "tool" }>).input); // a spawn call stays standalone so its tab button shows
     let lastUserIdx = -1; for (let k = items.length - 1; k >= 0; k--) if (items[k].kind === "user") { lastUserIdx = k; break; }
+    const liveThinkIdx = busy && items[items.length - 1]?.kind === "thinking" ? items.length - 1 : -1; // the block still streaming
+    // What collapses into a "Used N tools" row: tool calls only. Thinking is not a tool and stays its
+    // own row (back-to-back thoughts merge, see thinkingRun); so do task lines. The count in the
+    // header is the number of rows inside it.
+    const isWork = (t: Item) => isPlainTool(t);
+    // A task's "started" line once a later line reports how it ended: only the outcome is shown.
+    const settledTasks = new Set<number>();
+    { const done = new Set<string>();
+      for (let k = items.length - 1; k >= 0; k--) { const t = items[k]; if (t.kind !== "notice" || t.noticeKind !== "task") continue;
+        const key = taskLabel(t.text); if (t.status && t.status !== "started") done.add(key); else if (done.has(key)) settledTasks.add(k); } }
     // Only the tail is mounted. Blocks still read their neighbours out of the FULL items array, so
     // the role label and turn-final footer stay correct at the window edge.
     const start = Math.max(0, items.length - visible);
     for (let i = start; i < items.length; i++) {
       const cur = items[i];
       if (cur.kind === "tool" && isTodoTool((cur as Extract<Item, { kind: "tool" }>).name)) continue; // pinned checklist replaces the inline card
-      if (isPlainTool(items[i])) {
-        let j = i; const run: Extract<Item, { kind: "tool" }>[] = [];
-        while (j < items.length && isPlainTool(items[j])) { run.push(items[j] as Extract<Item, { kind: "tool" }>); j++; }
-        if (run.length >= 2) { // collapse a run of tools into one accordion
-          nodes.push(<ToolGroup key={"tg" + i} tools={run} live={busy && j === items.length} />);
+      if (cur.kind === "notice" && cur.noticeKind === "task" && settledTasks.has(i)) continue; // superseded by its finished line
+      if (isWork(cur)) {
+        // A run of back-to-back tool calls (a TodoWrite in the middle is hidden, not a break).
+        let j = i; const run: { it: Item; i: number }[] = [];
+        while (j < items.length && (isWork(items[j]) || (items[j].kind === "tool" && isTodoTool((items[j] as Extract<Item, { kind: "tool" }>).name)))) {
+          const it = items[j];
+          if (isWork(it)) run.push({ it, i: j });
+          j++;
+        }
+        const live = busy && j === items.length;
+        if (run.length >= 2) {
+          const render = (k: number) => <MessageBlock items={items} i={k} busy={busy} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={openArtifact} />;
+          nodes.push(<ToolGroup key={"tg" + i} entries={run} live={live} render={render} />);
           i = j - 1; continue;
         }
       }
-      nodes.push(<MessageBlock key={i} assistantName={assistantName} items={items} i={i} busy={busy} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={openArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} />);
+      const tr = thinkingRun(items, i, liveThinkIdx);
+      if (tr) { nodes.push(<ThinkingCard key={"th" + i} it={tr.merged} isLast={false} busy={busy} />); i = tr.end - 1; continue; }
+      nodes.push(<MessageBlock key={i} assistantName={assistantName} items={items} i={i} busy={busy} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={openArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} note={cur.kind !== "user" ? undefined : cur.held ? heldNote : cur.ranOn ? ranNoteAt[i] : undefined} onSendNow={sendHeldNow} />);
     }
     return nodes;
-  }, [items, visible, busy, activeId, sendState, reading, answerAsk, onMsgMenu, openArtifact, assistantName]);
+  }, [items, visible, busy, activeId, sendState, reading, answerAsk, onMsgMenu, openArtifact, assistantName, heldNote, ranNotes, sendHeldNow]);
 
   const ui = (
     <div className={"app" + (drawer ? " drawer-open" : "") + (sbHidden ? " sb-hidden" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
@@ -3270,6 +3857,9 @@ function App() {
           <button className="ut-reload" onClick={hardRefresh}>Reload</button>
           <button className="ut-dismiss" onClick={() => setUpdateAvail(false)} aria-label="Dismiss">×</button>
         </div>
+      )}
+      {wrapPrompt && wrapShow && !wrappedOpen && wrappedYear && (
+        <WrappedAnnounce year={wrappedYear} onOpen={() => setWrappedOpen(true)} onDismiss={() => recordWrappedSeen("dismissed")} onLater={() => { wrapSeenHere.current = true; setWrapPrompt(false); setWrapShow(false); }} />
       )}
       {limitToast && provider === "claude" && (
         <div className="limit-toast" role="status">
@@ -3332,7 +3922,7 @@ function App() {
       )}
       {settingsOpen && (
         <div className="modal-scrim" onClick={() => setSettingsOpen(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal settings-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">Settings<button className="modal-x" onClick={() => setSettingsOpen(false)} aria-label="Close">×</button></div>
             <div className="settings-body">
               <div className="settings-section">Appearance</div>
@@ -3348,6 +3938,7 @@ function App() {
                   <option value="system">System</option>
                 </select>
               </label>
+              <PlanSettings info={planInfo} setInfo={setPlanInfo} />
               <div className="settings-section">Notifications</div>
               <label className="settings-row">
                 <span className="settings-row-main">
@@ -3408,6 +3999,11 @@ function App() {
       )}
       <div className="scrim" onClick={() => setDrawer(false)} />
       <ConnectionsModal open={connOpen} onClose={() => setConnOpen(false)} activeId={activeId} />
+      {wrappedOpen && (
+        <React.Suspense fallback={null}>
+          <WrappedOverlay year={wrappedYear ?? undefined} onClose={() => { setWrappedOpen(false); if (new URLSearchParams(location.search).get("wrapped")) { const u = new URL(location.href); u.searchParams.delete("wrapped"); history.replaceState(null, "", u); } }} />
+        </React.Suspense>
+      )}
       <aside className="sidebar">
         <div className="sb-head">
           <span className="brand">{provider === "codex" ? <CodexMark /> : <Clawd size={1.1} danceKey={finishedKey} />} {assistantName}</span>
@@ -3428,14 +4024,18 @@ function App() {
           <button className="sb-gear" onClick={() => setSettingsOpen(true)} aria-label="Settings" title="Settings">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
           </button>
-          <button className="sb-gear" onClick={() => setConnOpen(true)} aria-label="Connections" title="Connections (MCP servers, skills, memory, network)">
+          <button className={"sb-gear" + connDot} onClick={() => setConnOpen(true)} aria-label="Connections" title={connTitle}>
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="2.6" /><circle cx="5" cy="5" r="2" /><circle cx="19" cy="5" r="2" /><circle cx="12" cy="20" r="2" /><path d="M10.2 10.2 6.4 6.4M13.8 10.2l3.8-3.8M12 14.6V18" /></svg>
           </button>
         </div>
         <button className="new-chat" onClick={newChat}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
-          New chat
+          {projects.project ? "New chat in "+projects.project.name : "New chat"}
         </button>
+        {!guest && defaultCwd && <ProjectMenu state={projects} active={activeId} choose={path=>{
+          projects.select(path);projectRef.current=path;setSearch("");setSearchHits([]);
+          if(!activeStoreRef.current)cwdRef.current=path||defaultCwd;
+        }}/>}
         <div className="sb-search">
           <svg className="sb-search-ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></svg>
           <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search chats & messages" />
@@ -3460,25 +4060,14 @@ function App() {
               {!titleMatches.length && !contentMatches.length && !searching && !searchError && <div className="conv-group-label">No matches</div>}
             </div>
           ) : (
-            <>
-              {favConvs.length > 0 && (
-                <div>
-                  <div className="conv-group-label">Favorites</div>
-                  {favConvs.map(renderConv)}
-                </div>
-              )}
-              {groups.map((g) => (
-                <div key={g.label}>
-                  <div className="conv-group-label">{g.label}</div>
-                  {g.items.map(renderConv)}
-                </div>
-              ))}
-              {!convs.length && <div className="conv-group-label">No conversations yet</div>}
-              {hasMore && <div className="conv-group-label conv-more" onClick={loadMoreConvs}>Load more…</div>}
-            </>
+            sidebarRows
           )}
         </div>
         <div className="sb-foot">
+          <button className="term-link wrapped-link" onClick={() => { setWrappedOpen(true); setDrawer(false); }}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.5 6.6 19.5l1.2-6L3.300 9.300l6.100-.7z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" /></svg>
+            Wrapped{wrappedYear ? " " + wrappedYear : ""}
+          </button>
           {!guest && <button type="button" className="term-link" onClick={() => setAppsOpen(true)}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5" /><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5" /><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5" /><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5" /></svg>
             Apps
@@ -3487,6 +4076,7 @@ function App() {
       </aside>
 
       <main className="main">
+        {ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} plan={activePlan} /> : <RationBar fableSelected={fableSelected} own={null} />}
         {findOpen && <div className="chat-find" role="search">
           <input ref={findInputRef} autoFocus aria-label="Find in this chat" placeholder="Find in this chat" value={findQuery} onChange={e => { setFindQuery(e.target.value); setFindIndex(0); }} onKeyDown={e => { if (e.key === "Escape") setFindOpen(false); if (e.key === "Enter") { e.preventDefault(); setFindIndex(i => i + (e.shiftKey ? -1 : 1)); } }} />
           <span role="status">{findCount ? ((findIndex % findCount + findCount) % findCount) + 1 : 0} / {findCount}</span>
@@ -3545,8 +4135,14 @@ function App() {
                 : `Sending ${queued} queued message${queued > 1 ? "s" : ""}…`}
           </div>
         )}
+        {failedConv && failedConv === activeId && (
+          <div className="conv-load-error" role="alert">
+            {items.length ? "Couldn’t refresh this conversation." : navigator.onLine ? "Couldn’t load this conversation." : "This conversation isn’t available offline."}
+            <button onClick={() => void loadConv(failedConv)}>Retry</button>
+          </div>
+        )}
         <div className="scroll" ref={scrollRef} onScroll={onThreadScroll}>
-          {items.length === 0 ? (
+          {items.length === 0 && activeId && (loadingConv || failedConv === activeId) ? null : items.length === 0 ? (
             <div className="empty">
               <div className="ct-hero">{provider === "codex" ? <CodexMark large /> : <Clawd size={5} danceKey={finishedKey} />}</div>
               <h2>{greeting()}. What are we making?</h2>
@@ -3580,7 +4176,7 @@ function App() {
           <div className={"composer-row" + (rowNarrow ? " narrow" : "")} ref={rowRef}>
           <div className="cside cside-left">
               <div className="model-picker up">
-                <button className="model-btn" onClick={() => setMenuOpen((o) => (o === "model" ? "" : "model"))} title="Model and advisor">
+                <button className={"model-btn" + (modelPending ? " pending" : "")} onClick={() => { if (!models.length) loadModelsRef.current(); setPlanMenuOpen(false); setMenuOpen((o) => (o === "model" ? "" : "model")); }} title={modelPending ? PENDING_TIP : "Model and advisor"}>
                   <span>{modelBtnName}</span>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
                 </button>
@@ -3671,6 +4267,24 @@ function App() {
                   )}
                 </div>
               )}
+              {planInfo && planInfo.plans.length > 1 && (
+                <div className="model-picker up">
+                  <button className={"model-btn" + (planPending ? " pending" : "")} title={planPending ? PENDING_TIP : "Plan this chat runs on"} onClick={() => { setMenuOpen(""); setPlanMenuOpen((o) => !o); }}>
+                    <span>{planInfo.plans.find((p) => p.id === activePlan)?.label || activePlan}</span>
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                  </button>
+                  {planMenuOpen && <div className="picker-scrim" onClick={() => setPlanMenuOpen(false)} />}
+                  {planMenuOpen && (
+                    <div className="model-menu" role="dialog" aria-label="Plan">
+                      {planInfo.plans.map((p) => (
+                        <button key={p.id} className="model-row" onClick={() => onPickPlan(p.id)}>
+                          <span className="model-line">{p.label}{p.id === activePlan && <span className="dot">●</span>}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
           </div>
           <div className={"composer" + (dragOver ? " drag-over" : "") + (ringMode ? " ultra-on ultra-" + ringMode.slice(5) : "")} onDrop={onDrop} onDragOver={onDragOver} onDragLeave={() => setDragOver(false)}>
             {uploading > 0 && <div className="attach-err" role="status">Uploading {uploading} file{uploading === 1 ? "" : "s"}…</div>}
@@ -3709,7 +4323,7 @@ function App() {
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M21 12.5l-8.5 8.5a5 5 0 01-7-7L14 5.5a3.3 3.3 0 014.7 4.7l-9.2 9.2a1.6 1.6 0 01-2.3-2.3l8.5-8.5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
                 <input type="file" multiple style={{ display: "none" }} onChange={onFile} />
               </label>
-              <button className="act-btn" onClick={() => setConnOpen(true)} title="Connections — MCP servers, skills, memory, network">
+              <button className={"act-btn" + connDot} onClick={() => setConnOpen(true)} aria-label="Connections" title={connTitle}>
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M9 7V4a1 1 0 0 1 1-1h1a1 1 0 0 1 1 1v3M15 7V4a1 1 0 0 0-1-1M7 7h10l-.6 9a3 3 0 0 1-3 2.8H10.6a3 3 0 0 1-3-2.8L7 7z" /><path d="M12 18v3" /></svg>
               </button>
               {/* The CLI's slash commands. On a phone Enter is a newline, so typing "/" is not enough
@@ -3747,7 +4361,7 @@ function App() {
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
                 </button>
               )}
-              <button className="send-btn" onClick={doSend} disabled={uploading > 0 || (!input.trim() && !attachments.length)} title={busy ? "Queue this message (sent after the current turn)" : "Send"}>
+              <button className="send-btn" onClick={doSend} disabled={uploading > 0 || (!input.trim() && !attachments.length)} title={busy && provider === "codex" ? "Send to the current turn" : busy ? "Queue this message (sent after the current turn)" : "Send"}>
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M12 20V5M6 11l6-6 6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
               </button>
             </div>
@@ -3806,7 +4420,7 @@ function App() {
             <button onClick={() => { copyText(msgMenu.text); setMsgMenu(null); }}>Copy text</button>
             <button onClick={() => { openArtifact(noteFromText(msgMenu.text, activeId)); setMsgMenu(null); }}>Open in editor</button>
             {msgMenu.kind === "user" && !(activeStore?.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && <button onClick={() => startEdit(msgMenu.i, msgMenu.text)}>Edit &amp; rerun</button>}
-            {msgMenu.kind === "user" && activeStore && !(activeStore.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && !isFirstTurn(activeStore.items, msgMenu.i) && !busy && <button className="ctx-danger" onClick={() => void deleteFrom(msgMenu.i)}>Delete from here</button>}
+            {msgMenu.kind === "user" && activeStore && !(activeStore.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && !isFirstTurn(activeStore.items, msgMenu.i) && !busy && !noDelete && <button className="ctx-danger" onClick={() => void deleteFrom(msgMenu.i)}>Delete from here</button>}
           </div>
         </>
       )}
@@ -3816,7 +4430,7 @@ function App() {
           <div className="ctx-menu" style={{ top: Math.min(convMenu.y, window.innerHeight - 160), left: Math.min(convMenu.x, window.innerWidth - 180) }}>
             <button onClick={() => renameConv(convMenu.id, convMenu.title)}>Rename</button>
             <button onClick={() => { toggleFav(convMenu.id); setConvMenu(null); }}>{convMenu.fav ? "Unfavorite" : "Favorite"}</button>
-            <button className="ctx-danger" onClick={() => deleteConv(convMenu.id)}>Delete</button>
+            {!noDelete && <button className="ctx-danger" onClick={() => deleteConv(convMenu.id)}>Delete</button>}
           </div>
         </>
       )}
@@ -3848,6 +4462,7 @@ function App() {
         </div>
       )}
       <VoiceMode bridge={voiceBridge} open={voiceOpen} onClose={() => setVoiceOpen(false)} pendingAsk={pendingAsk} onAnswer={answerAsk} speakFinalOnly={speakFinalOnly} ttsVoice={ttsVoice || undefined} tapToTalk={tapToTalk} />
+      <LightboxHost />
     </div>
   );
   if (!desktopMode) return <MascotProvider.Provider value={provider}>{ui}</MascotProvider.Provider>;

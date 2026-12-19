@@ -150,7 +150,10 @@ export async function getConv(cid: string): Promise<{ items: any[]; busy: boolea
         const meta = metaReq.result;
         if (!meta) { resolve(null); return; }
         const rows = ((itemsReq.result || []) as any[]).sort((a, b) => a.idx - b.idx);
-        resolve({ items: rows.map((r) => r.item), meta });
+        // Old snapshots sometimes committed only the cursor or the tail.
+        // Never request a delta on top of a missing prefix.
+        const complete = rows.length === meta.count && rows.every((r, i) => r.idx === i);
+        resolve({ items: rows.map((r) => r.item), meta: complete ? meta : { ...meta, evCount: 0, busy: false } });
       };
       t.onerror = () => resolve(null);
     });
@@ -292,7 +295,8 @@ export async function drainQueue(): Promise<number> {
   let sent = 0;
   for (const it of items) {
     try {
-      const r = await fetch("/app/api/start", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(it.body) });
+      const r = await fetch("/app/api/start", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...it.body, human: true }) }); // queued only from the composer: a person typed it
+      if (r.status === 409) { if (it.qid != null) await removeQueued(it.qid); continue; } // another process runs the session: drop it, never send it later
       if (!r.ok) break; // server reachable but rejected — stop to avoid a hot loop; leave queued
       if (it.qid != null) await removeQueued(it.qid);
       sent++;

@@ -1,5 +1,6 @@
 import { resolveAttachments, emailSignatures, emailSenders, emailAnswerText, type EmailDraft } from "./app-runner.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
+import { viaSharedWorkspace } from "./shared-workspace-mcp.ts";
 import { chatTitle, providerChatTitle } from "./chat-title";
 import { CODEX_TITLE_REQUEST, CodexTitleStream } from "./codex-title";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -126,7 +127,9 @@ export class CodexConversation {
   private turnId?: string;
   private turnStarted = 0;
   private turnDone?: () => void;
+  // Serialize delivery, leaving the active turn open for follow-ups.
   private queue = Promise.resolve();
+  private active?: { finished: Promise<void>; generation: number };
   private streamed = new Set<string>();
   private titleStreams = new Map<string, CodexTitleStream>();
   private asks = new Map<string, { meta: PendingAsk; resolve: (answer: string) => void }>();
@@ -165,6 +168,14 @@ export class CodexConversation {
     this.emit(this.statusEvent());
     if (wasBusy !== this.busy) this.emit({ t: "busy", busy: this.busy, ...(this.busy ? { since: this.busyStart } : {}) });
   }
+  relayEvent(event: AppEvent) {
+    const e = { ...event, _seq: this.sequence++ };
+    this.log.push(e);
+    this.lastActivity = Date.now();
+    if (this.log.length > 5000) { this.log.shift(); this.runStart = Math.max(0, this.runStart - 1); }
+    for (const fn of this.subs.keys()) { try { fn(e); } catch {} }
+  }
+
   private emit(event: AppEvent) {
     const e = { ...event, _seq: this.sequence++ }; this.lastActivity = Date.now();
     this.log.push(e);
@@ -243,7 +254,7 @@ export class CodexConversation {
     this.booting = (async () => {
       let stored = this.mcpOverride || {};
       if (!this.mcpOverride && this.opts.mcpFile && existsSync(this.opts.mcpFile)) stored = JSON.parse(readFileSync(this.opts.mcpFile, "utf8"));
-      const config = { mcp_servers: codexMcpConfig({ ...stored, ...sharedMcpConfig(this.opts, this.id, "codex", this.model) }) };
+      const config = { mcp_servers: codexMcpConfig({ ...(await viaSharedWorkspace(stored, this.opts.mcpFile)), ...sharedMcpConfig(this.opts, this.id, "codex", this.model) }) };
       const developerInstructions = [richChatInstructions, this.opts.sharedTools ? sharedInstructions("codex", this.model) : "", this.opts.handoffContext || ""].filter(Boolean).join("\n\n");
       this.emailGate ||= await createEmailGate(async reason => {
         if (this.closed || !this.busy) return false;
@@ -275,20 +286,46 @@ export class CodexConversation {
   private enqueue(text: string, cid?: string): Promise<void> {
     if (this.closed) return Promise.reject(new Error("Codex conversation is closed"));
     const generation = this.interruptGeneration;
-    this.runStart = this.log.length;
+    if (!this.busy) this.runStart = this.log.length;
     this.emit({ t: "user", text, ...(cid ? { cid } : {}) });
     if (!this.meta.first) { this.meta.first = text; this.meta.title = chatTitle(text); this.persist(); }
-    this.setPhase("starting");
+    if (!this.busy) this.setPhase("starting");
+    let completion: Promise<void> | undefined;
     const next = this.queue.then(async () => {
-      if (this.closed) return;
+      if (this.closed || generation !== this.interruptGeneration) { if (!this.active && this.busy) this.finish(); return; }
+      const mode = /^\/(plan|default)\b\s*/.exec(text);
+      const active = this.active;
+      if (active) {
+        if (active.generation === generation && this.turnId && this.client && !mode && this.runtimeModel === this.model) {
+          try {
+            await this.client.request("turn/steer", {
+              threadId: this.meta.threadId, expectedTurnId: this.turnId,
+              input: [{ type: "text", text, text_elements: [] }],
+            });
+            completion = active.finished;
+            return;
+          } catch (error: any) {
+            // A timeout may mean the server accepted the input. Avoid a duplicate.
+            if (/timed out|exited|closed/i.test(error.message)) {
+              this.emit({ t: "error", message: "Could not confirm follow-up delivery. " + error.message });
+              return;
+            }
+            // The turn may have ended in flight. Start once after its completion.
+          }
+        }
+        await active.finished;
+        if (this.closed || generation !== this.interruptGeneration) return;
+      }
+      this.setPhase("starting");
       try {
         if (this.client && this.runtimeModel !== this.model) { this.client.close(); this.client = undefined; }
         await this.boot();
         if (this.closed || generation !== this.interruptGeneration) { this.finish(); return; }
-        const mode = /^\/(plan|default)\b\s*/.exec(text);
         if (mode) { this.meta.mode = mode[1] as "plan" | "default"; text = text.slice(mode[0].length) || (this.meta.mode === "plan" ? "Create a plan for the current task." : "Continue with the current task."); this.persist(); }
         this.turnStarted = Date.now(); this.tokenBaseline = this.tokenUsage?.total; this.lastUsage = undefined; this.streamed.clear(); this.tools.clear(); this.titleStreams.clear();
         const finished = new Promise<void>(resolve => { this.turnDone = resolve; });
+        this.active = { finished, generation };
+        completion = finished;
         this.setPhase("waiting");
         const effort = this.settings.effortLevel || null;
         const result = await this.client!.request("turn/start", {
@@ -296,16 +333,15 @@ export class CodexConversation {
           model: this.model, effort, serviceTier: this.settings.fastMode ? "priority" : "default",
           ...(this.meta.mode ? { collaborationMode: { mode: this.meta.mode, settings: { model: this.model, reasoning_effort: effort, developer_instructions: null } } } : {}),
         });
-        if (this.turnDone) { this.turnId = result.turn.id; if (generation !== this.interruptGeneration) await this.interrupt(); }
-        await finished;
+        if (this.turnDone) { this.turnId = result.turn.id; if (generation !== this.interruptGeneration) await this.client!.request("turn/interrupt", { threadId: this.meta.threadId, turnId: this.turnId }); }
       } catch (error: any) { this.emit({ t: "error", message: error.message || String(error) }); this.finish(); }
     });
-    this.queue = next.catch(() => {}); return next;
+    this.queue = next.catch(() => {}); return next.then(() => completion);
   }
   private finish() {
     for (const [bid, stream] of this.titleStreams) { const text = stream.finish(); if (text) this.emit({ t: "text_delta", text, bid }); }
     this.titleStreams.clear();
-    this.turnId = undefined; this.setPhase("idle"); this.persist(); const done = this.turnDone; this.turnDone = undefined; done?.();
+    this.active = undefined; this.turnId = undefined; this.setPhase("idle"); this.persist(); const done = this.turnDone; this.turnDone = undefined; done?.();
   }
   async interrupt() {
     this.interruptGeneration++;

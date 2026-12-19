@@ -15,9 +15,16 @@ import { join } from "node:path";
 import { z } from "zod";
 import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
+import { viaSharedWorkspace } from "./shared-workspace-mcp.ts";
 import { CodexConversation, getOrCreateCodex, getCodex, codexLiveStatuses, isCodexModel } from "./codex-runner";
 import { readHandoff, deleteHandoff, readLaunchContext, saveLaunchContext } from "./provider-handoff";
 import { sharedMcpConfig, sharedInstructions } from "./shared-mcp";
+import { classifyUserRow, HIDDEN_STRIP, noticeText, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
+import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planToken, planTokenStale, planTokenExpiry, readPlan, readPlans, setPlan, usablePlan, type PlanId } from "./plan.ts";
+import { makeUsageCache } from "./usage-cache.ts";
+import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
+import { mergeStatus, spawnQueryOpts, type LiveStatus as AppSessionStatus } from "./app-sessions.ts";
+import { sessionHolders, heldMessage, sameProcess } from "./session-lock.ts";
 
 // Turn logging, paired with the "[turn] accept" lines app-server writes. An accept with no matching
 // done/error/closed is a turn the runner swallowed; a done with the user still seeing nothing points at
@@ -32,6 +39,26 @@ function tlog(event: string, fields: Record<string, unknown>): void {
 // snake_case fields; the .jsonl transcript writes the SAME event as `compactMetadata` with
 // camelCase fields. Reading only one shape is why a replayed/reloaded compaction lost its numbers
 // and fell back to a bare "conversation compacted" line instead of the "freed Nk tokens" card.
+// #region hook-blocked prompts
+// A UserPromptSubmit hook that blocks leaves a system/informational record ("UserPromptSubmit
+// operation blocked by hook:\n<reason>\n\nOriginal prompt: ..."). The prompt is dropped, no reply
+// follows, and the chat showed the message as sent. Returns the one-line error to show, else null.
+export function hookBlockNotice(o: { subtype?: unknown; content?: unknown }): string | null {
+  if (o.subtype !== "informational" || typeof o.content !== "string") return null;
+  const m = o.content.match(/^UserPromptSubmit operation blocked by hook:\s*\n([^\n]*)/);
+  if (!m) return null;
+  const reason = m[1].trim().slice(0, 200);
+  return `Not sent: ${reason || "blocked by a hook"}`;
+}
+// The prompt such a record says was blocked, without the hidden directives, else null. The CLI writes
+// no user row for it, so this record is the only place the message survives.
+export function hookBlockedPrompt(o: { subtype?: unknown; content?: unknown }): string | null {
+  if (hookBlockNotice(o) === null) return null;
+  const c = o.content as string, mark = "\n\nOriginal prompt: ", i = c.indexOf(mark);
+  return i < 0 ? null : c.slice(i + mark.length).replace(HIDDEN_STRIP, "").trim() || null;
+}
+// #endregion
+
 function compactMeta(o: any): { trigger: "manual" | "auto"; preTokens?: number; postTokens?: number; durationMs?: number } {
   const md = o?.compact_metadata || o?.compactMetadata || {};
   const num = (...vals: unknown[]): number | undefined => { for (const v of vals) if (typeof v === "number" && isFinite(v)) return v; return undefined; };
@@ -45,7 +72,7 @@ function compactMeta(o: any): { trigger: "manual" | "auto"; preTokens?: number; 
 
 // #region normalized events (one shape for live SDK output AND replayed .jsonl history)
 export type AppEvent =
-  | { t: "init"; sessionId: string; model: string; cwd: string }
+  | { t: "init"; sessionId: string; model: string; cwd: string; plan?: PlanId }
   | { t: "text"; text: string; bid?: string }
   | { t: "text_delta"; text: string; bid?: string } // streamed token (includePartialMessages)
   | { t: "thinking"; text: string; bid?: string }
@@ -64,15 +91,17 @@ export type AppEvent =
   | { t: "compacting"; active: boolean } // compaction started/stopped (drives the progress banner, incl. auto-compaction)
   | { t: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; email?: EmailDraft } // Claude asks with tappable options (optionally multi-select / free-text)
   | { t: "ask_done"; askId: string; answer: string } // an ask was answered (or cancelled)
-  | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string } // an echoed user turn; cid = the sender's client id, so it can match its own echo exactly; midTurn = sent while a turn was running (folded into it, not a turn of its own)
+  | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: PlanId } } // an echoed user turn; cid = the sender's client id, so it can match its own echo exactly; midTurn = sent while a turn was running (folded into it, not a turn of its own)
   // Real token accounting for the turn (from the SDK result message): output = tokens Claude
   // actually generated this turn (thinking + text + tool-call args); in/cacheRead = context read.
   | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage }
   // A background/peer event surfaced in the thread: a subagent task settling, or a message from
   // another of Filip's running sessions (peer-send-message). kind drives how it renders.
-  | { t: "notice"; kind: "task" | "peer" | "info" | "skill"; text: string; from?: string; status?: string }
+  | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string }
   | { t: "busy"; busy: boolean; since?: number }
   | { t: "error"; message: string }
+  // This chat's plan needs a sign-in (token dead and not renewable): the client shows a sign-in card.
+  | { t: "plan_reauth"; plan: string; name: string }
   | { t: "closed" }
   // First frame on every SSE: which live log this is and how far it has got. A client that carries a
   // cursor from a different epoch (the runner restarted) is told to reload rather than fold a stale
@@ -91,7 +120,8 @@ export type AppEvent =
   // Context window occupancy, from the usage the API reports on every assistant message. One source.
   | { t: "context"; used: number; max?: number }
   // The model this conversation runs on: at init, and whenever it is switched.
-  | { t: "model"; model: string }
+  | { t: "model"; model: string }  // a turn started on this model
+  | { t: "plan"; plan: PlanId }      // a turn started on this plan
   // Effort / advisor model / fast mode for this conversation, echoed so every device watching it
   // shows the same choice — the same reason the model switch is broadcast.
   | { t: "settings"; settings: SessionSettings }
@@ -292,8 +322,11 @@ export async function cleanDictation(raw: string, timeoutMs = 15000): Promise<st
 // When a turn comes from hands-free voice mode, we append a hidden instruction so Claude keeps the
 // reply short and TTS-friendly (it's read aloud to someone driving). It's wrapped in a sentinel tag
 // so replay strips it from the visible transcript; the live UI already renders the user's own words.
-const VOICE_DIRECTIVE = "The user is in hands-free voice mode while driving; your reply will be read aloud by text-to-speech. Keep it brief and conversational: lead with the answer in one or two spoken sentences. Do not use markdown, bullet or numbered lists, tables, code blocks, headings, or URLs unless explicitly asked. Write times and numbers as words a voice would say (for example 'five thirty PM', not '5:30 PM'). Only expand if the user asks for detail.";
-export function decorateVoiceTurn(text: string): string { return `${text}\n\n<voice-mode>${VOICE_DIRECTIVE}</voice-mode>`; }
+const VOICE_RULES = "Keep it brief and conversational: lead with the answer in one or two spoken sentences. Do not use markdown, bullet or numbered lists, tables, code blocks, headings, or URLs unless explicitly asked. Write times and numbers as words a voice would say (for example 'five thirty PM', not '5:30 PM'). Only expand if the user asks for detail.";
+const VOICE_DIRECTIVE = "The user is in hands-free voice mode while driving; your reply will be read aloud by text-to-speech. " + VOICE_RULES;
+// The phone bridge (phone/bridge.ts) sends voice: "phone": same rules, but the caller may be anywhere.
+const PHONE_DIRECTIVE = "The user is on a phone call with you; your reply will be read aloud by text-to-speech. Where the user is and what they are doing is unknown. " + VOICE_RULES;
+export function decorateVoiceTurn(text: string, voice: unknown = true): string { return `${text}\n\n<voice-mode>${voice === "phone" ? PHONE_DIRECTIVE : VOICE_DIRECTIVE}</voice-mode>`; }
 // Appended to the FIRST turn of a new chat so the sidebar gets a real title without a second query.
 // The model opens its reply with <title>3-6 words</title>; the runner strips that off the live stream
 // and the client strips it on replay, so the user never sees it, and convMeta reads it back off the
@@ -375,14 +408,20 @@ export async function getSupportedModels(): Promise<AppModel[]> { return (await 
 // rendering (it otherwise defaults to terminal-style plain text). The UI renders these inline.
 const APP_UI_SYSTEM_APPEND = [
   "You are replying inside a rich chat UI (not a terminal), so use its rendering:",
-  "- Images/plots/screenshots you create render inline. Reference a file you wrote under the working",
-  "  directory with markdown, e.g. ![chart](chart.png), and it shows in the chat. Prefer this over",
-  "  describing an image or dumping base64.",
-  "- Any file you save under the working directory is served for download automatically. To hand the",
+  "- Images/plots/screenshots render inline. Reference the file with markdown, e.g. ![chart](chart.png)",
+  "  or ![x](/abs/path/x.jpg), and it shows in the chat. Prefer this over describing an image or",
+  "  dumping base64. A relative path resolves from the working directory. An absolute path works for",
+  "  any file the chat page can read: anywhere on the box in the owner's chats, only the working",
+  "  directory in a guest chat. A path with spaces needs %20 or <angle brackets>.",
+  "- Any file you save is served for download automatically. To hand the",
   "  user a file of ANY type (CSV, PDF, zip, image, SVG, ...), just link its path in markdown, e.g.",
   "  [results.csv](out/results.csv) or [wiring.svg](wiring.svg); it renders as a download card. The",
   "  link to the saved path IS the download: do not git-commit the file, upload it anywhere, convert",
   "  its format, or hand-build a URL to 'host' it. Save it, link it, done.",
+  "- Write every local file link and image with the file's absolute path, and only once the file",
+  "  exists. A relative path is resolved against the chat's starting directory, which differs from",
+  "  your shell's directory after a cd, and then the link opens as 'File not found'. If the path has",
+  "  a space or parenthesis, wrap it in angle brackets: [notes](</home/me/My Notes/a (1).pdf>).",
   "- Fenced code blocks are syntax-highlighted with a copy button. A fenced ```html, ```svg, or",
   "  ```jsx/tsx/react block renders as a LIVE preview in a split-screen artifact panel, so when the",
   "  user asks for a webpage, diagram, chart, SVG, or a small interactive component, return it as one",
@@ -400,26 +439,8 @@ const APP_UI_SYSTEM_APPEND = [
   "  of a few options), ask with this tool instead of writing the question in prose. The user taps an",
   "  answer. Ask one clear question with short option labels.",
 ].join("\n");
-// Machine-added blocks appended to a user turn. Stripped everywhere a turn is displayed, compared
-// or replayed, so the user only ever sees what they actually typed.
-// The CLI's note after the model reads an image ("[Image: original 2856x1280, displayed at ...]") is
-// an isMeta user row. Never shown live; on reload it rendered as a user bubble.
-const IMAGE_NOTE_RE = /^\[Image: original \d+x\d+/;
-const HIDDEN_STRIP = /\s*<(voice-mode|turn-context|title-request)>[\s\S]*?<\/\1>\s*/g;
 const TITLE_TAG = /<title>[\s\S]*?<\/title>\s*/i; // the conversation-title tag the first reply opens with
 // #endregion
-
-// When Claude loads a skill, its whole body is injected as a user message that starts with
-// "Base directory for this skill: <path>/<name>". We render a small "loaded skill" card instead of
-// the full text (which otherwise looks like the user pasted the entire skill file). Returns the
-// skill's name, or null when the text isn't a skill load.
-function skillLoadName(txt: string): string | null {
-  if (!txt.startsWith("Base directory for this skill:")) return null;
-  const m = /^Base directory for this skill:\s*(.+)$/m.exec(txt);
-  if (!m) return null;
-  const p = m[1].trim().replace(/[/\\]+$/, "");
-  return p.split(/[/\\]/).pop() || p;
-}
 
 // "3 minutes", "2 hours 10 minutes", "4 days". Coarse on purpose: the point is to stop the model
 // inventing a figure, not to give it a stopwatch.
@@ -432,16 +453,6 @@ function humanGap(ms: number): string {
   if (h < 36) return rm ? `${h} hour${h === 1 ? "" : "s"} ${rm} minute${rm === 1 ? "" : "s"}` : `${h} hour${h === 1 ? "" : "s"}`;
   const d = Math.round(h / 24);
   return `${d} day${d === 1 ? "" : "s"}`;
-}
-
-function textOfContent(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((b: any) => (b?.type === "text" ? b.text : b?.type === "tool_result" ? textOfContent(b.content) : ""))
-      .join("");
-  }
-  return "";
 }
 
 // #region live conversation
@@ -465,6 +476,8 @@ export interface ConvOpts {
   mcpFile?: string; // STATE_DIR/claude-app-mcp.json — persisted MCP servers to connect for this chat
   skills?: string[] | "all"; // which skills this chat may use (the SDK `skills` option); omit for CLI defaults
   settings?: SessionSettings; // effort / advisor model / fast mode for this chat (the flag settings layer)
+  spawnName?: string; // set for a chat started by claude-spawn: its name and its CLAUDE_SPAWNED_TAB
+  plan?: PlanId; // the plan this chat's next turn starts on; omit for the person's selection
 }
 
 // The slice of Claude Code's settings the chat UI lets you set per conversation. These go into the
@@ -564,20 +577,36 @@ export const RESUME_PROMPT = [
   "Read your last few messages to see what you were doing, then continue that work from where it stopped.",
   "Do not reply \"No response requested\", do not ask whether to continue, and do not summarise what happened unless the work itself needs it.",
 ].join(" ");
-// The injected turn is marked isMeta in the transcript. Render it as a notice, not as a message the
-// user never typed. Matches both our prompt and the CLI's default, for transcripts written before this.
-const RESUME_PROMPT_RE = /^(The service hosting this conversation restarted|Continue from where you left off)/;
+// Sent by restart-wake.ts to a chat that was idle but holding background work when the service
+// restarted: the turn itself was done, the watchers/crons/wakeups it had were killed.
+export const HOLD_PROMPT = [
+  "The service hosting this conversation restarted. Your last turn had finished, but every background task, watcher, cron job and scheduled wakeup you had running was killed with the old process.",
+  "Recreate the ones that are still needed, the same way you set them up, then stop.",
+  "Do not redo finished work, do not reply \"No response requested\", and do not summarise what happened.",
+].join(" ");
+// Who sent a turn is decided by the sender, never by matching its text (see user-rows.ts). Only the
+// browser marks a turn human; restart-wake, ct-redeploy, subscription-resume and ct-auto-update send
+// automated turns, which render as one grey line.
+const WAKE_TEXT_RE = /^The service hosting this conversation restarted/;
+const WAKE_NOTICE = "Resumed after a service restart.";
+const machineNotice = (t: string) => (WAKE_TEXT_RE.test(t.trim()) ? WAKE_NOTICE : "Automated: " + noticeText(t));
+// A person's turn carries origin {kind:"human"} into the transcript row, which is what replay trusts.
+const userMsg = (content: string, human: boolean, uuid?: string): SDKUserMessage => ({
+  type: "user", ...(uuid ? { uuid: uuid as any } : {}), message: { role: "user", content }, parent_tool_use_id: null,
+  ...(human ? { origin: { kind: "human" as const } } : {}),
+});
 
 // An exhausted subscription does NOT always arrive as a rate_limit_event. The CLI also injects a
 // SYNTHETIC assistant message whose entire text is "You've hit your session limit · resets 2:30pm
 // (America/New_York)". Nothing recognised it, so that sentence was rendered as if Claude had said it
 // and the turn was silently abandoned: no notice, no auto-resume. Recognise it and treat it as the
 // rejection it is.
-const SESSION_LIMIT_RE = /hit your (?:session|usage) limit/i;
+const SESSION_LIMIT_RE = /hit your (?:session|usage|(?:\d+[- ]hour)|weekly) limit/i;
 // The CLI's own terminal failure text for a turn the API refused ("API Error: 529 Overloaded",
 // "API Error: Connection lost mid-response"). Also delivered as a synthetic assistant message, so
 // without this it read as something Claude chose to say.
 const API_ERROR_RE = /^API Error:/i;
+const OWN_AUTH_RE = /Invalid API key|authentication_error|Please run \/login|OAuth token has expired|Invalid bearer token|API Error: 401/i;
 // One line for a retried API failure. The SDK reports every attempt as a system/api_error message
 // with a `formatted` summary; `attempt` lets a long outage say so without repeating itself.
 function apiErrorNotice(err: any, attempt: number): string {
@@ -639,6 +668,13 @@ function appUiSystemAppend(): string {
 // the concrete model every turn ran on, so without this a reopened chat could only show that.
 let modelChoiceHook: ((id: string, model: string) => void) | null = null;
 export function onModelChoice(fn: (id: string, model: string) => void) { modelChoiceHook = fn; }
+let planChoiceHook: ((id: string, plan: PlanId) => void) | null = null;
+export function onPlanChoice(fn: (id: string, plan: PlanId) => void) { planChoiceHook = fn; }
+// Every session id this runner starts or forks into (the init message). The chat list shows only
+// these plus interactive terminal tabs, so SDK runs from other apps (email agent, classifiers) that
+// share ~/.claude/projects for usage billing never appear as chats (Filip 2026-11-18).
+let appSessionHook: ((id: string) => void) | null = null;
+export function onAppSession(fn: (id: string) => void) { appSessionHook = fn; }
 
 export class Conversation {
   id: string; // session id once known; a temp key beforehand
@@ -663,6 +699,16 @@ export class Conversation {
   // watcher" after a few minutes; it then dropped out of busy, and the sweeper closed the chat and
   // killed the watcher (RustDesk cart chat, 2026-10-24 06:19, launched 03:25, busy=0 from 03:40).
   private liveTasks = new Set<string>();
+  // What the chat is running, for the restart and OOM push notifications (restart-wake.ts): the live
+  // background tasks by type + description, and the last top-level tool call of the current turn.
+  private liveTaskInfo: { type: string; description: string; ambient: boolean }[] = [];
+  private lastToolDesc = "";
+  workSummary(): string[] {
+    const out: string[] = [];
+    if (this.phase !== "idle") out.push(this.lastToolDesc || this.phase);
+    for (const t of this.liveTaskInfo) if (!t.ambient) out.push(`${t.type === "local_agent" ? "agent" : t.type === "local_bash" ? "bash" : t.type}: ${t.description}`.slice(0, 120));
+    return out;
+  }
   // Session cron jobs and /loop wakeups live in the CLI process too and send no task signal at all,
   // so they are tracked from the tool calls: CronCreate holds for 7 days (the CLI expires recurring
   // jobs then), a matching number of CronDelete calls releases it, ScheduleWakeup holds until a
@@ -689,9 +735,16 @@ export class Conversation {
   get seq(): number { return this.seqCounter - 1; } // highest _seq handed out so far (-1 = none)
   get isClosed(): boolean { return this.closed; }
   private curMsgId = ""; // id of the assistant message being streamed: block ids are <msg>:<index>
+  // Text and thinking blocks streamed so far that the transcript does not hold yet. A block reaches
+  // the transcript only once the SDK hands back its finished message, so a chat reopened mid-reply
+  // got a transcript without the half-written block and a stream cursor past its first tokens: the
+  // rest of the reply arrived as a new bubble with no opening fence and showed as raw text
+  // (2026-11-23, voiceprint chat). /app/api/conversation adds these to its snapshot (openBlocks).
+  private open = new Map<string, { kind: "text" | "thinking"; text: string; closed: boolean }>();
   private ctxMax = 0;    // context window for this model, fetched once after init
   lastActivity = Date.now();
   private resume?: string;
+  private spawnName?: string;
   private notifier?: AskNotifier;
   private mcpFile?: string;
   private skills?: string[] | "all";
@@ -722,11 +775,24 @@ export class Conversation {
   // from the transcript). Otherwise reopening a live conversation replays every prior turn.
   private seqCounter = 0; // stable per-conversation sequence so a reconnect can dedupe
   private currentTurnText = ""; // text of the in-flight user turn — re-sent if the limit cuts it off
+  private currentTurnHuman = false; // whether a person typed it, kept for the re-send
+  private lastAuthRetry = 0; // when a turn was last retried after a renewed plan token
   private pendingRateLimit: { resumeAt: number; type?: string } | null = null; // set when a turn is rejected by the subscription limit
   private forkAt?: string;      // resumeSessionAt for the next (forked) run — the kept history's last entry
   private forkNext = false;     // one-shot: the next run() should fork the session (edit-and-rerun)
   private runGen = 0;           // bumped per run() so a superseded run's finally stays quiet
   private inited = false;       // an init event has been seen (the SDK session is live)
+  plan: PlanId;                   // the plan the live process runs on (its token is fixed at spawn)
+  planChoice: PlanId;             // the plan this chat's next turn starts on; a pick mid-turn waits here
+  private spawnAt = 0;            // when the live process was started
+  private tokenUsed?: string;     // the plan access token the live process was started with
+  // Messages sent while a model or plan pick was waiting for the running turn to end. They are not
+  // folded into that turn: they run as the next turn, on the new pick (releaseHeld).
+  private held: { text: string; cid?: string; uuid: string }[] = [];
+  firstText?: string;             // a new chat's first message: its title until the transcript has one
+  readonly startedAt = Date.now();
+  private runModel?: string;      // the model the live query runs on; a pick waits in pendingModel
+  turnModel?: string;             // the model the last turn started on
   private pendingModel?: string; // a model change waiting for an idle boundary to be pushed to the live query
   settings: SessionSettings = {};   // flag-layer settings for this chat (effort, advisor model, fast mode)
   private pendingSettings?: SessionSettings; // a settings change waiting for an idle boundary, same as pendingModel
@@ -752,10 +818,12 @@ export class Conversation {
     this.cwd = opts.cwd;
     this.model = opts.model;
     this.resume = opts.resume;
+    this.spawnName = opts.spawnName;
     this.notifier = opts.notifier;
     this.mcpFile = opts.mcpFile;
     this.skills = opts.skills;
     if (opts.settings) this.settings = { ...opts.settings };
+    this.plan = this.planChoice = usablePlan(opts.plan ?? readPlan());
   }
 
   // fromNow: subscribe to FUTURE events only (no buffer replay). Used when a client reopens a
@@ -822,8 +890,28 @@ export class Conversation {
   // (server-assigned) askId so its answer actually unblocks the tool.
   listPendingAsks(): PendingAsk[] { return [...this.pendingAskMeta.values()]; }
 
+  relayEvent(event: AppEvent) {
+    const e = { ...event, _seq: this.seqCounter++ };
+    this.log.push(e);
+    this.lastActivity = Date.now();
+    if (this.log.length > 5000) { this.log.shift(); this.runStart = Math.max(0, this.runStart - 1); }
+    for (const fn of this.subs.keys()) { try { fn(e); } catch {} }
+  }
+
+  // Half-written blocks of the running turn, as the events a finished transcript would hold.
+  openBlocks(): AppEvent[] {
+    const out: AppEvent[] = [];
+    for (const [bid, b] of this.open) if (b.text) out.push(b.kind === "text" ? { t: "text", text: b.text, bid } : { t: "thinking", text: b.text, bid });
+    return out;
+  }
+
   private emit(e: AppEvent) {
     (e as any)._seq = this.seqCounter++;
+    if ((e.t === "text_delta" || e.t === "thinking_delta") && e.bid) {
+      const kind = e.t === "text_delta" ? "text" : "thinking";
+      const b = this.open.get(e.bid);
+      if (b) b.text += e.text; else this.open.set(e.bid, { kind, text: e.text, closed: false });
+    } else if (e.t === "block_end") { const b = this.open.get(e.bid); if (b) b.closed = true; }
     this.lastActivity = Date.now(); // any output counts as activity: a long turn with no attached
     // client must not look idle to the sweeper (it only used to be bumped on send()).
     this.log.push(e);
@@ -840,10 +928,11 @@ export class Conversation {
   // nothing that reads the old boolean has to change on the same day.
   setPhase(phase: Phase, detail?: string) {
     if (phase === this.phase && detail === this.phaseDetail) return;
-    const wasBusy = this.busy;
+    const wasBusy = this.busy, turnEnded = phase === "idle" && this.phase !== "idle";
     this.phase = phase; this.phaseDetail = detail; this.phaseSince = Date.now();
     this.emit({ t: "status", phase, since: this.phaseSince, ...(detail ? { detail } : {}) });
     if (wasBusy !== this.busy) this.emit({ t: "busy", busy: this.busy, ...(this.busy ? { since: this.busySince() } : {}) });
+    if (turnEnded && this.held.length) void this.releaseHeld();
   }
   statusEvent(): AppEvent { return { t: "status", phase: this.phase, since: this.phaseSince, ...(this.phaseDetail ? { detail: this.phaseDetail } : {}) }; }
 
@@ -900,7 +989,31 @@ export class Conversation {
     return `<turn-context>Local time is now ${stamp}. ${gap} Use these figures for anything time-related; do not estimate elapsed time any other way.</turn-context>`;
   }
 
-  send(text: string, cid?: string) {
+  // A model or plan pick that the running process is not on yet.
+  private pickWaiting(): boolean { return (this.model || "default") !== (this.runModel || "default") || usablePlan(this.planChoice) !== this.plan; }
+
+  // The turn ended (or was stopped): put a waiting model pick on the live query, then run the held
+  // messages. The first starts the turn (and restarts the process on a new plan); the rest join it.
+  private async releaseHeld() {
+    await this.applyPendingModel();
+    const held = this.held; this.held = [];
+    for (const m of held) this.send(m.text, m.cid, true, m.uuid);
+  }
+
+  // The held messages, for the restart record: a restart re-sends them after it wakes the chat.
+  heldMessages(): { text: string; cid?: string }[] { return this.held.map(({ text, cid }) => ({ text, ...(cid ? { cid } : {}) })); }
+  // The held messages as events, for a screen that opens the chat while they wait (they are in no transcript).
+  heldEvents(): AppEvent[] { return this.held.map(({ text, cid, uuid }) => ({ t: "user", text, uuid, ...(cid ? { cid } : {}), held: true })); }
+
+  // `release` is the uuid of a held message being run now: it is never held again.
+  send(text: string, cid?: string, human = false, release?: string) {
+    if (human && !release && !this.closed && this.running && this.phase !== "idle" && this.pickWaiting()) {
+      const uuid = messageId(cid);
+      this.held.push({ text, cid, uuid });
+      tlog("held", { conv: this.id });
+      this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), held: true });
+      return;
+    }
     // A closed conversation can still be in the map: the reaper skips one that has a watcher, and a
     // client tab reconnects to it. Dropping the turn here meant messages were "accepted" and then
     // silently never ran (a chat closed overnight would not start in the morning). Reopen instead:
@@ -912,19 +1025,41 @@ export class Conversation {
       if (!this.resume && this.inited) this.resume = this.id;
       tlog("reopen", { conv: this.id });
     }
+    // A plan change applies from this message: an idle live process started under the other plan
+    // is replaced by a fresh one resuming this session, so the turn runs on the new token.
+    const turnStart = !this.busy;
+    let restarted = false;
+    const want = usablePlan(this.planChoice);
+    if (this.running && turnStart && (this.plan !== want || planTokenStale(this.plan, this.tokenUsed))) {
+      tlog("plan-restart", { conv: this.id, from: this.plan });
+      if (!this.resume && this.inited) this.resume = this.id;
+      this.runGen++; // supersede the old run so its finally stays quiet
+      try { this.q?.close(); } catch { /* */ }
+      this.q = null; this.running = false; this.waiter = undefined;
+      this.pendingModel = undefined; // the fresh query starts on this.model
+      this.plan = want; this.runModel = this.model;
+      restarted = true;
+    }
+    if (turnStart) {
+      this.turnModel = (restarted ? this.model : this.runModel ?? this.model) || "default";
+      this.emit({ t: "model", model: this.turnModel });
+      this.emit({ t: "plan", plan: this.plan });
+    }
     this.lastActivity = Date.now();
     this.currentTurnText = text; // remember it so a subscription-limit rejection can re-run this turn
+    this.currentTurnHuman = human;
     // The user is actively driving this conversation, so any auto-resume we had queued for it is
     // no longer wanted (this counts as the "easy cancel" for the default-on behaviour).
     try { cancelResume(this.id); } catch { /* */ }
     const midTurn = this.running; // folded into the running turn by the SDK, not a turn of its own
     this.runStart = this.log.length; // a new turn begins here (replay boundary for late subscribers)
-    const uuid = messageId(cid);
-    this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), ...(midTurn ? { midTurn } : {}) });
+    const uuid = release ?? messageId(cid);
+    if (!human) this.emit({ t: "notice", kind: "info", text: machineNotice(text) });
+    else this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), ...(midTurn ? { midTurn } : {}), ...(release ? { ranOn: { model: this.turnModel || "default", plan: this.plan } } : {}) });
     this.setPhase(this.inited ? "waiting" : "starting");
     // The model often repeats the first reply's <title> line on later turns; strip it there too.
     this.titleScan = true; this.titleEmit = false; this.titleBuf = "";
-    const msg: SDKUserMessage = { type: "user", uuid: uuid as any, message: { role: "user", content: text + "\n\n" + this.turnContext() }, parent_tool_use_id: null };
+    const msg = userMsg(text + "\n\n" + this.turnContext(), human, uuid);
     // Arm the hung-query watchdog before dispatching. A dead subprocess answers neither a live waiter
     // nor the queue, and its dead inputGen is parked exactly at the waiter below, so the healthy-path
     // early return must be covered too. handle() clears this the instant any real message arrives.
@@ -973,7 +1108,7 @@ export class Conversation {
     // The hung query usually swallowed the turn into its dead waiter, leaving the queue empty; only
     // re-inject when nothing is queued, so a turn still sitting in the queue is never double-sent.
     if (pending && this.queue.length === 0) {
-      this.queue.push({ type: "user", message: { role: "user", content: pending + "\n\n" + this.turnContext() }, parent_tool_use_id: null });
+      this.queue.push(userMsg(pending + "\n\n" + this.turnContext(), this.currentTurnHuman));
     }
     void this.run();
     this.armHungWatch();           // the fresh query must answer too, or recycle again (now rate-limited)
@@ -984,12 +1119,18 @@ export class Conversation {
   // it while a turn streams both threw AND wedged the query, so the turn never answered. So never push
   // it live during a turn. Record it, reflect it in the UI immediately, and apply it at the next idle
   // boundary (applyPendingModel, called from the result handler). Applied now only if already idle.
+  // The model event goes out with the next turn start (send), not here.
   async setModel(model: string) {
     this.model = model;
     this.pendingModel = model;
-    this.emit({ t: "model", model }); // every device watching this chat shows the switch right away
     if (!this.id.startsWith("new-")) modelChoiceHook?.(this.id, model); // a new chat persists at init
     if (!this.busy) await this.applyPendingModel();
+  }
+  // Change the plan for THIS conversation. A plan's token is fixed when the process starts, so the
+  // pick applies at the next turn start (the plan-restart in send), like a model picked mid-turn.
+  setPlanChoice(plan: PlanId) {
+    this.planChoice = usablePlan(plan);
+    if (this.inited) planChoiceHook?.(this.id, this.planChoice); // a new chat persists at init
   }
   // Push a queued model change to the live query. Only safe when the query is up and idle. On the
   // transient "not ready" error it stays pending and is retried at the next idle boundary; it is never
@@ -997,15 +1138,40 @@ export class Conversation {
   private async applyPendingModel() {
     if (!this.pendingModel || !this.q || !this.inited || this.closed || this.busy) return;
     const m = this.pendingModel;
+    this.pendingModel = undefined; // taken: a second caller at the same idle boundary must not push it again
     try {
       await this.q.setModel(m);
+      this.runModel = m;
       if (this.launchOpts.sharedTools) {
         const stored = this.mcpFile ? await mcpServersForQuery(this.mcpFile) : {};
         await this.applyMcpServers(stored);
       }
-      this.pendingModel = undefined;
     }
-    catch (e: any) { tlog("setmodel-defer", { conv: this.id, msg: String(e?.message || e).slice(0, 80) }); }
+    catch (e: any) { this.pendingModel ??= m; tlog("setmodel-defer", { conv: this.id, msg: String(e?.message || e).slice(0, 80) }); }
+  }
+
+  // This chat's plan token stopped working. The chat and the selection stay on the plan (2026-12-02: a
+  // token that died at its 8 h expiry sent every chat to Shared). Renew the login: when that works the
+  // turn is retried on the new token; when it does not, or a retry fails the same way within a minute,
+  // the chat shows a sign-in card for the plan. Every outcome is in the journal ([turn] plan-auth) and
+  // the renewal attempt itself in the renew log (login-renew.ts).
+  private ownPlanAuthFailed(detail: string) {
+    const plan = this.plan, name = planName(plan) ?? "Plan";
+    const repeat = Date.now() - this.lastAuthRetry < 60_000;
+    this.setPhase("idle");
+    void (async () => {
+      let renewed = false;
+      try { renewed = !repeat && isLoginPlan(plan) && await renewLogin(loginDir(homedir(), plan), undefined, "chat-auth-failed"); }
+      catch (e) { tlog("plan-auth-error", { conv: this.id, plan, msg: JSON.stringify(String((e as Error)?.message ?? e).slice(0, 200)) }); }
+      tlog("plan-auth", { conv: this.id, plan, renewed, repeat, login: isLoginPlan(plan), tokenLeftMin: Math.round(((planTokenExpiry(plan) ?? 0) - Date.now()) / 60_000), detail: JSON.stringify(detail.slice(0, 160)) });
+      if (renewed && this.currentTurnText && this.id) {
+        this.lastAuthRetry = Date.now();
+        armResume({ convId: this.id, text: this.currentTurnText, resumeAt: Date.now() + 2000, createdAt: Date.now() });
+        this.emit({ t: "notice", kind: "info", text: `${name} token renewed. Retrying` });
+      } else {
+        this.emit({ t: "plan_reauth", plan, name });
+      }
+    })();
   }
 
   // Merge a settings patch (effort level, advisor model, fast mode) into this chat. Same shape as
@@ -1033,12 +1199,33 @@ export class Conversation {
     try { return (await this.q?.mcpServerStatus?.()) ?? []; } catch { return []; }
   }
 
+  // MCP sign-in, through the SDK's control requests (present on the query object, not in its typings).
+  // mcpAuthenticate starts the server's OAuth flow and answers with the URL the user opens; with a
+  // redirectUri the provider sends the browser back to us, and mcpSubmitOAuthCallbackUrl hands the
+  // full callback URL (code + state) to the CLI, which finishes the token exchange and stores it in
+  // ~/.claude, so every chat sees the server signed in.
+  async mcpAuthenticate(name: string, redirectUri?: string): Promise<{ authUrl?: string; requiresUserAction?: boolean; callbackExpected?: boolean; redirectScheme?: string; state?: string } | null> {
+    const q = this.q as any;
+    if (!q?.mcpAuthenticate) return null;
+    return (await q.mcpAuthenticate(name, redirectUri)) ?? null;
+  }
+  async mcpSubmitCallback(name: string, callbackUrl: string): Promise<unknown> {
+    const q = this.q as any;
+    if (!q?.mcpSubmitOAuthCallbackUrl) throw new Error("not running");
+    return q.mcpSubmitOAuthCallbackUrl(name, callbackUrl);
+  }
+  async mcpReconnect(name: string): Promise<void> {
+    const q = this.q as any;
+    if (!q?.reconnectMcpServer) throw new Error("not running");
+    await q.reconnectMcpServer(name);
+  }
+
   // Apply a new persisted MCP set to THIS already-running conversation without restarting it.
   // setMcpServers replaces the whole dynamic set, so we always re-include the ask_user server.
   // Returns which servers were added/removed and any connection errors (or null if not running).
   async applyMcpServers(stored: Record<string, McpServerConfig>) {
     if (!this.q?.setMcpServers) return null;
-    const payload = { ...BUILTIN_MCP, ...stored, ...sharedMcpConfig(this.launchOpts, this.id, "claude", this.model), ...(this.askServer ? { "app-ui": this.askServer } : {}) };
+    const payload = { ...BUILTIN_MCP, ...(await viaSharedWorkspace(stored, this.mcpFile)), ...sharedMcpConfig(this.launchOpts, this.id, "claude", this.model), ...(this.askServer ? { "app-ui": this.askServer } : {}) };
     try { return await this.q.setMcpServers(payload); }
     catch (e: any) { this.emit({ t: "error", message: "setMcpServers: " + (e?.message || e) }); return null; }
   }
@@ -1098,7 +1285,7 @@ export class Conversation {
     if (forkAtUuid) { this.resume = this.id; this.forkAt = forkAtUuid; this.forkNext = true; }
     else { this.resume = undefined; this.forkAt = undefined; this.forkNext = false; } // editing the first turn -> fresh session
     this.closed = false;
-    void this.run(text, cid);                    // bumps runGen, starts the forked query, emits the edited user turn
+    void this.run(text, cid, true);              // the edit box is a person typing; bumps runGen, starts the forked query, emits the edited user turn
     try { oldQ?.close(); } catch { /* the old run's finally is superseded (older gen) -> stays silent */ }
     return rewind;
   }
@@ -1188,15 +1375,17 @@ export class Conversation {
     this.emit({ t: "closed" });
   }
 
-  private async *inputGen(first?: string, cid?: string): AsyncGenerator<SDKUserMessage> {
+  private async *inputGen(first?: string, cid?: string, human = false): AsyncGenerator<SDKUserMessage> {
     if (first !== undefined) {
       this.currentTurnText = first; // re-sent if the subscription limit cuts this opening turn off
+      this.currentTurnHuman = human;
       this.runStart = this.log.length; // first turn's replay boundary
       const uuid = messageId(cid);
-      this.emit({ t: "user", text: first, uuid, ...(cid ? { cid } : {}) });
+      if (!human) this.emit({ t: "notice", kind: "info", text: machineNotice(first) });
+      else this.emit({ t: "user", text: first, uuid, ...(cid ? { cid } : {}) });
       this.setPhase("starting");
       this.titleScan = true; this.titleEmit = true; this.titleBuf = ""; // this is the conversation's first turn -> ask for a title
-      yield { type: "user", uuid: uuid as any, message: { role: "user", content: first + "\n\n" + TITLE_DIRECTIVE + "\n\n" + this.turnContext() }, parent_tool_use_id: null };
+      yield userMsg(first + "\n\n" + TITLE_DIRECTIVE + "\n\n" + this.turnContext(), human, uuid);
     }
     while (!this.closed) {
       const next = this.queue.shift() ?? (await new Promise<SDKUserMessage | null>((res) => { this.waiter = res; }));
@@ -1207,7 +1396,20 @@ export class Conversation {
 
   // Start the SDK query. `first` is the opening user turn for a brand-new chat;
   // omit it when resuming (the client sends the next turn via send()).
-  async run(first?: string, cid?: string) {
+  async run(first?: string, cid?: string, human = false) {
+    // One process per session id (session-lock.ts). A plain resume of an id that a terminal tab or
+    // another process runs is refused here, whichever path asked: start, reopen, requery, recycle,
+    // restart-wake, auto-resume. A fork is let through: it only reads the transcript and runs under a new id.
+    if (this.resume && !this.forkNext) {
+      const held = sessionHolders(this.resume);
+      if (held.length) {
+        tlog("refuse", { conv: this.id, why: "held", pid: held[0].pid, entrypoint: held[0].entrypoint });
+        this.queue = []; // never deliver this turn later, into a session the user did not mean
+        this.emit({ t: "error", message: heldMessage(held[0]) });
+        this.setPhase("idle");
+        return;
+      }
+    }
     // A refork tears down the current query and starts a fresh one; each run() gets a generation
     // token so the OLD run's finally (fired when its query ends) knows it was superseded and stays
     // quiet — otherwise it would emit a spurious closed/busy:false that drops the client's stream.
@@ -1220,18 +1422,28 @@ export class Conversation {
     // Persisted MCP servers (managed from the Settings panel) connect alongside the always-present
     // in-process ask_user server. A missing/empty file just yields {}.
     let stored: Record<string, McpServerConfig> = {};
-    if (this.mcpFile) { try { stored = await mcpServersForQuery(this.mcpFile); } catch {} }
+    if (this.mcpFile) { try { stored = await viaSharedWorkspace(await mcpServersForQuery(this.mcpFile), this.mcpFile); } catch {} }
+    const spawn = spawnQueryOpts(this.spawnName, !!this.resume);
+    // The child gets this chat's plan and that plan's current token (re-read from its credentials file).
+    this.plan = usablePlan(this.planChoice); this.runModel = this.model; this.tokenUsed = this.plan === "shared" ? undefined : planToken(this.plan) ?? undefined;
+    this.spawnAt = Date.now();
+    if (first !== undefined && human && !this.resume && !this.inited) this.firstText = first;
     this.q = query({
-      prompt: this.inputGen(first, cid),
+      prompt: this.inputGen(first, cid, human),
       options: {
         cwd: this.cwd,
         // Replace Claude Code's bare "Continue from where you left off." with a prompt that says a
         // restart interrupted the turn and to pick the work back up (see RESUME_PROMPT).
         // The bundled CLI only offers its todo tools to older models. These two turn TodoWrite on for
         // every model (and the TaskCreate family off), since the desktop task panel reads TodoWrite.
-        env: { ...(process.env as Record<string, string>), CLAUDE_CODE_RESUME_PROMPT: RESUME_PROMPT, CLAUDE_CODE_ENABLE_TODO_TOOLS: "1", CLAUDE_CODE_ENABLE_TASKS: "0" },
+        env: { ...process.env, ...chatPlanEnv(this.plan), CLAUDE_CODE_RESUME_PROMPT: RESUME_PROMPT, CLAUDE_CODE_ENABLE_TODO_TOOLS: "1", CLAUDE_CODE_ENABLE_TASKS: "0", ...spawn.env },
+        ...(spawn.extraArgs ? { extraArgs: spawn.extraArgs } : {}),
         ...(this.model ? { model: this.model } : {}),
         ...(this.resume ? { resume: this.resume } : {}),
+        // A brand-new chat runs under the id it was created with (a UUID made at /app/api/start), so
+        // the start reply already carries the real session id. Only on the very first run: a later
+        // fresh session (editing the first turn) must get a new id, never reuse this one.
+        ...(!this.resume && !this.inited && UUID_RE.test(this.id) ? { sessionId: this.id } : {}),
         ...forkOpts,
         ...(this.skills ? { skills: this.skills } : {}), // which skills this chat may use
         // Effort / advisor model / fast mode for this chat. Same flag layer applyFlagSettings writes
@@ -1339,13 +1551,22 @@ export class Conversation {
           // today. Overwriting the choice with it pinned every chat to the concrete model of the moment,
           // so when "default" moved from Opus 4.8 to 5.5 old chats stayed on 4.8 and the selector
           // showed 4.8. A resume that passed no model runs the CLI default, i.e. "default".
-          const chosen = this.model || "default";
-          this.emit({ t: "init", sessionId: anyM.session_id || this.id, model: chosen, cwd: anyM.cwd });
+          const chosen = this.runModel || "default";
+          this.turnModel = chosen;
+          this.emit({ t: "init", sessionId: anyM.session_id || this.id, model: chosen, cwd: anyM.cwd, plan: this.plan });
+          appSessionHook?.(String(anyM.session_id || this.id));
           this.emit({ t: "model", model: chosen });
+          this.emit({ t: "plan", plan: this.plan });
           if (this.model && anyM.session_id) modelChoiceHook?.(anyM.session_id, this.model);
+          // The plan this process runs on, for the usage counters (by session and start time), and
+          // the chat's pick, so a reopened chat comes back on its own plan.
+          recordSessionPlan(String(anyM.session_id || this.id), this.plan, this.spawnAt);
+          planChoiceHook?.(String(anyM.session_id || this.id), this.planChoice);
           if (this.phase === "starting") this.setPhase("waiting");
           // An MCP server that failed to connect is the classic silent pre-model stall. Say so.
-          for (const m of (anyM.mcp_servers as { name: string; status: string }[] | undefined) || []) if (m.status && m.status !== "connected") this.emit({ t: "notice", kind: "info", text: `MCP server "${m.name}" ${m.status}.` });
+          // needs-auth / disabled are standing states (a plugin nobody signed in to), posted on every
+          // start and resume as noise (Filip, 2026-11-08); only an actual failure is worth a line.
+          for (const m of (anyM.mcp_servers as { name: string; status: string }[] | undefined) || []) if (m.status && !["connected", "needs-auth", "disabled", "pending"].includes(m.status)) this.emit({ t: "notice", kind: "info", text: `MCP server "${m.name}" ${m.status}.` });
           // The context window for this model, once. Every later context event carries it.
           void this.contextUsage().then((cu) => { if (cu?.raw_max_tokens) { this.ctxMax = cu.raw_max_tokens; this.emit({ t: "context", used: cu.total_tokens || 0, max: this.ctxMax }); } });
         }
@@ -1384,6 +1605,7 @@ export class Conversation {
           const all = new Set<string>();
           for (const t of (anyM.tasks as any[]) || []) if (t && t.task_id) { all.add(String(t.task_id)); if (!t.ambient) next.add(String(t.task_id)); }
           this.liveTasks = all;
+          this.liveTaskInfo = ((anyM.tasks as any[]) || []).filter((t) => t && t.task_id).map((t) => ({ type: String(t.task_type || "task"), description: String(t.description || ""), ambient: !!t.ambient }));
           const wasBusy = this.busy;
           this.bgTasks = next;
           if (wasBusy !== this.busy) this.emit({ t: "busy", busy: this.busy, ...(this.busy ? { since: this.busySince() } : {}) });
@@ -1394,11 +1616,23 @@ export class Conversation {
           const u = anyM.usage || {};
           this.emit({ t: "agent_progress", id: String(anyM.tool_use_id), tokens: u.total_tokens, toolUses: u.tool_uses, durationMs: u.duration_ms, lastTool: anyM.last_tool_name, subagentType: anyM.subagent_type, description: anyM.description });
         }
-        else if (anyM.subtype === "task_started") this.emit({ t: "notice", kind: "task", text: String(anyM.description || "background task"), status: "started" });
+        // A task with a tool_use_id has its own card (the Agent / background Bash tool card), which
+        // shows start, progress and agent_done. A notice row for it as well was a duplicate "started"
+        // line (Filip 2026-11-18). Only a task with no card gets a notice row. The transcript replay
+        // (agent_done only) already behaves this way.
+        else if (anyM.subtype === "task_started") {
+          if (!anyM.tool_use_id) this.emit({ t: "notice", kind: "task", text: String(anyM.description || "background task"), status: "started" });
+        }
         else if (anyM.subtype === "task_notification") {
-          const extra = anyM.usage ? ` (${anyM.usage.total_tokens || 0} tokens, ${anyM.usage.tool_uses || 0} tools)` : "";
-          this.emit({ t: "notice", kind: "task", text: String(anyM.summary || "background task") + extra, status: String(anyM.status || "done") });
           if (anyM.tool_use_id) this.emit({ t: "agent_done", id: String(anyM.tool_use_id), status: anyM.status || "completed", summary: anyM.summary ? String(anyM.summary).slice(0, 400) : undefined });
+          else {
+            const extra = anyM.usage ? ` (${anyM.usage.total_tokens || 0} tokens, ${anyM.usage.tool_uses || 0} tools)` : "";
+            this.emit({ t: "notice", kind: "task", text: String(anyM.summary || "background task") + extra, status: String(anyM.status || "done") });
+          }
+        }
+        else if (anyM.subtype === "informational" && hookBlockNotice(anyM)) {
+          this.emit({ t: "notice", kind: "error", text: hookBlockNotice(anyM)! });
+          tlog("hook-blocked", { conv: this.id, text: hookBlockNotice(anyM) });
         }
         else if (anyM.subtype === "notification") {
           const isPeer = anyM.triggeredBy === "peer-send-message" || anyM.provenance === "peer-send-message";
@@ -1441,19 +1675,24 @@ export class Conversation {
         // sentence instead of the notice. Arm from the message's own clock time.
         if (anyM.message?.model === "<synthetic>") {
           const t = textOfContent(anyM.message?.content);
+          if (this.plan !== "shared" && (anyM.error === "authentication_failed" || OWN_AUTH_RE.test(t))) {
+            this.ownPlanAuthFailed(t);
+            break;
+          }
           if (SESSION_LIMIT_RE.test(t)) {
             if (!this.pendingRateLimit) {
               const at = sessionLimitResetAt(t) ?? this.resetAtFrom({});
               if (at) this.pendingRateLimit = { resumeAt: at, type: "five_hour" };
             }
+            this.setPhase("limited");
             break; // armRateLimitedResume() emits the notice when the turn ends
           }
           // Any other synthetic text is a report ABOUT the turn, not part of the reply. It never
           // streams as deltas, so the live path dropped it and the chat showed nothing at all until
           // a reload replayed the transcript. Surface it now: failures as a notice, the rest as text.
           if (t.trim()) {
-            if (API_ERROR_RE.test(t.trim())) this.emit({ t: "notice", kind: "info", text: t.trim() });
-            else this.emit({ t: "text", text: t });
+            // Synthetic text is never Claude's own words, so it is never rendered as Claude's reply.
+            this.emit({ t: "notice", kind: "info", text: API_ERROR_RE.test(t.trim()) ? t.trim() : noticeText(t) });
             break;
           }
         }
@@ -1464,6 +1703,8 @@ export class Conversation {
           const used = u ? (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0) : 0;
           if (used > 0) this.emit({ t: "context", used, ...(this.ctxMax ? { max: this.ctxMax } : {}) });
         }
+        // The finished message is in the transcript now: its closed blocks are no longer open.
+        if (!anyM.parent_tool_use_id) for (const [bid, b] of this.open) if (b.closed) this.open.delete(bid);
         // text + thinking are streamed above via stream_event; from the aggregated
         // message we only need tool_use (its input is complete here).
         const blocks = (anyM.message?.content as any[]) || [];
@@ -1471,6 +1712,7 @@ export class Conversation {
           if (b?.type !== "tool_use") continue;
           if (b.name === "mcp__app-ui__ask_user") { this.askToolUseIds.add(b.id); continue; } // the ask card renders this, not a raw tool card
           this.noteScheduling(b.name, b.input);
+          if (!anyM.parent_tool_use_id) { const i = b.input || {}; this.lastToolDesc = `${b.name}: ${String(i.description || i.command || i.prompt || i.file_path || i.url || "").replace(/\s+/g, " ")}`.slice(0, 120); }
           this.emit({ t: "tool_use", id: b.id, name: b.name, input: b.input });
         }
         break;
@@ -1478,7 +1720,7 @@ export class Conversation {
       case "user": {
         // tool_result blocks come back as a user message
         const c = anyM.message?.content;
-        if (Array.isArray(c)) for (const b of c) if (b?.type === "tool_result") { if (this.askToolUseIds.has(b.tool_use_id)) continue; this.emit({ t: "tool_result", id: b.tool_use_id, content: b.content, isError: !!b.is_error }); }
+        if (Array.isArray(c)) for (const b of c) if (b?.type === "tool_result") { if (this.askToolUseIds.has(b.tool_use_id)) continue; this.emit({ t: "tool_result", id: b.tool_use_id, content: stripImageData(b.content), isError: !!b.is_error }); }
         if (!anyM.parent_tool_use_id && Array.isArray(c) && c.some((b: any) => b?.type === "tool_result") && this.phase === "tool") this.setPhase("waiting"); // results are in; the model is being called again
         // A loaded skill is injected as a user text message ("Base directory for this skill: ...");
         // surface it as a compact card instead of dumping the whole skill file into the thread.
@@ -1527,6 +1769,7 @@ export class Conversation {
         const usage: TurnUsage = { input, output, thinking, cacheCreate, cacheRead, context, total: context + output, costUsd: anyM.total_cost_usd || 0, durationMs: anyM.duration_ms || 0 };
         this.lastUsage = usage;
         this.emit({ t: "result", subtype: anyM.subtype, sessionId: anyM.session_id || this.id, costUsd: usage.costUsd, usage });
+        this.open.clear(); // the turn is over: every block is in the transcript
         if (context > 0) this.emit({ t: "context", used: context, ...(this.ctxMax ? { max: this.ctxMax } : {}) });
         break;
       }
@@ -1538,7 +1781,6 @@ export class Conversation {
 // #region registry (one Conversation per session id / new-chat key)
 type LiveConversation = Conversation | CodexConversation;
 const conversations = new Map<string, LiveConversation>();
-let tmpCounter = 0;
 
 // Open (or reattach to) a conversation. For a brand-new chat pass resume=undefined and
 // a `first` turn to run(); we return the temp key immediately and the real session id
@@ -1553,7 +1795,7 @@ export function getOrCreate(key: string | null, opts: ConvOpts): LiveConversatio
     conversations.set(c.id, c);
     c.onEvent((e) => { if (e.t === "closed") setTimeout(() => reapIfIdle(c), 60_000); });
     if (key) conversations.set(key, c);
-    if (handoff && key) c.onEvent((e) => { if (e.t === "init") { saveLaunchContext(e.sessionId, opts, handoff.events); deleteHandoff(key); } });
+    c.onEvent((e) => { if (e.t === "init") { saveLaunchContext(e.sessionId, opts, handoff?.events || saved?.events || []); if (handoff && key) deleteHandoff(key); } });
     return c;
   }
   // A closed conversation is a dead query. It can outlive close() in the map when a viewer reattached
@@ -1563,7 +1805,11 @@ export function getOrCreate(key: string | null, opts: ConvOpts): LiveConversatio
     c.lastActivity = Date.now();
     return c;
   }
-  const id = (handoff ? null : key) || `new-${Date.now().toString(36)}-${tmpCounter++}`;
+  // A new chat gets its real id now (the SDK runs under it, see run()), so /app/api/start returns
+  // the id every later send uses. Before 2026-11-06 it got a temp "new-" id and the client learned
+  // the real one only from the stream's init event; a stream that missed init left the app on the
+  // temp id and every follow-up started another new chat.
+  const id = (handoff ? null : key) || crypto.randomUUID();
   opts = { ...opts, launchAlias: opts.launchAlias || id };
   const c = new Conversation(id, opts);
   conversations.set(id, c);
@@ -1586,6 +1832,11 @@ export function get(key: string): LiveConversation | undefined {
   const c = conversations.get(key) || getCodex(key);
   return c && !c.isClosed ? c : undefined; // closed -> not live, so the client resumes via /start
 }
+// Chats started here whose first message is known: the list shows one from the moment it is sent,
+// before its transcript exists or has a title.
+export function startedChats(): { id: string; text: string; cwd: string; at: number }[] {
+  return [...new Set(conversations.values())].filter((c): c is Conversation => c instanceof Conversation && !!c.firstText && !c.isClosed).map((c) => ({ id: c.id, text: c.firstText!, cwd: c.cwd, at: c.startedAt }));
+}
 // Stop a conversation and forget it, so the next open builds a fresh one (new epoch) from the
 // transcript. Used before the transcript is cut (delete-from-here): the old process must not write
 // to it again, and clients holding the old log must reload rather than resume into it.
@@ -1603,7 +1854,7 @@ export function discard(key: string): void {
 // transcript mtime, fell through to the unread test, and showed an unread dot instead of "thinking".
 // (Measured: three busy worktree tabs reported status "busy" here while /app reported nothing at all
 // for two of them and busy=false for the third.)
-export type LiveStatus = { busy: boolean; waiting: boolean; terminal?: boolean; since?: number };
+export type LiveStatus = AppSessionStatus & { since?: number };
 const SESSIONS_DIR = join(homedir(), ".claude", "sessions");
 let sessCache: { at: number; map: Record<string, LiveStatus> } = { at: 0, map: {} };
 function cliSessionStatuses(): Record<string, LiveStatus> {
@@ -1622,8 +1873,9 @@ function cliSessionStatuses(): Record<string, LiveStatus> {
       // was flagged terminal and every status dot would have turned violet. A real terminal tab is
       // entrypoint "cli" and carries a tmux pane reference.
       if (o.entrypoint !== "cli") continue;
-      // A crashed session leaves its last state on disk forever, so only trust a live pid.
-      if (!existsSync(`/proc/${o.pid}`)) continue;
+      // A crashed session leaves its last state on disk forever, so only trust the same live process
+      // (pid alive AND its start time matches; see sameProcess).
+      if (!sameProcess(o.pid, o.procStart)) continue;
       const busy = o.status === "busy" || o.status === "thinking";
       // `waiting` from this registry is DELIBERATELY IGNORED. The hook writes it on a notification
       // and nothing reliably clears it, so it goes stale: a tab was reported waiting for 34 minutes
@@ -1638,6 +1890,27 @@ function cliSessionStatuses(): Record<string, LiveStatus> {
   return map;
 }
 
+// Chats a restart right now would cut off: mid-turn (or parked on a question, whose answer would be
+// lost), or idle but holding background work. restart-wake.ts records these on SIGTERM.
+export function wakeSnapshot(): { convId: string; interrupted: boolean; holds: boolean; work: string[]; cwd: string; held?: { text: string; cid?: string }[] }[] {
+  const out: ReturnType<typeof wakeSnapshot> = [];
+  for (const c of new Set(conversations.values())) {
+    if (c.isClosed) continue;
+    const s = c.statusInfo();
+    const interrupted = s.busy || s.waiting;
+    const holds = c instanceof Conversation && c.holdsWork();
+    const held = c instanceof Conversation ? c.heldMessages() : [];
+    if (interrupted || holds) out.push({ convId: c.id, interrupted, holds, work: c instanceof Conversation ? c.workSummary() : [], cwd: c.cwd, ...(held.length ? { held } : {}) });
+  }
+  return out;
+}
+
+// Every conversation with a running query, newest first: the MCP sign-in and the needs-auth dot work
+// from any of them, since a sign-in is stored once for all chats.
+export function runningConversations(): Conversation[] {
+  return [...new Set(conversations.values())].filter((c) => !!(c as any).q).reverse();
+}
+
 // Live status for every in-memory conversation, keyed by session id (for the list indicators),
 // merged with the CLI session registry so terminal-driven conversations are not reported idle.
 export function liveStatuses(): Record<string, LiveStatus> {
@@ -1647,7 +1920,7 @@ export function liveStatuses(): Record<string, LiveStatus> {
     const cli = out[c.id];
     // OR them: this process is authoritative for its own turn, but a CLI tab on the same session id
     // can be mid-tool while we have nothing running.
-    out[c.id] = { busy: mine.busy || !!cli?.busy, waiting: mine.waiting, terminal: !!cli?.terminal, ...(mine.since ? { since: mine.since } : cli?.since ? { since: cli.since } : {}) };
+    out[c.id] = { ...mergeStatus(mine, cli), ...(mine.since ? { since: mine.since } : cli?.since ? { since: cli.since } : {}) };
   }
   return out;
 }
@@ -1709,20 +1982,43 @@ setInterval(() => {
 // minutes after a restart with a 17 MB JS heap, and 64 GB after a week, which took the box down.
 // An unchanged transcript is now parsed once. Bounded by source bytes, LRU beyond that; files over
 // the per-file cap are parsed on demand and not kept.
-const REPLAY_CACHE_MAX_FILE = 64 * 1048576;
-const REPLAY_CACHE_MAX_TOTAL = 160 * 1048576;
-const replayCache = new Map<string, { size: number; mtimeMs: number; events: AppEvent[] }>();
+// 2026-11-12: a 220 MB coc-bot transcript (86 MB of it base64 screenshots) was over the per-file cap,
+// so every poll re-parsed it whole. Concurrent parses took the service past its 12 GB MemoryMax and
+// the OOM killer restarted it four times in 45 minutes. Three changes: image data is dropped at parse
+// time (the app renders only text blocks of a tool result, so it never showed them), the cache counts
+// the bytes it actually keeps (file size minus dropped image data), and concurrent calls for the same
+// file share one parse instead of each running their own.
+const REPLAY_CACHE_MAX_FILE = 256 * 1048576;
+const REPLAY_CACHE_MAX_TOTAL = 320 * 1048576;
+const replayInflight = new Map<string, Promise<{ events: AppEvent[]; kept: number }>>();
+const replayCache = new Map<string, { size: number; mtimeMs: number; events: AppEvent[]; kept: number }>();
 let replayCacheBytes = 0;
-function replayCacheRemember(path: string, size: number, mtimeMs: number, events: AppEvent[]) {
-  if (size > REPLAY_CACHE_MAX_FILE) return;
+function replayCacheRemember(path: string, size: number, mtimeMs: number, events: AppEvent[], kept: number) {
+  if (kept > REPLAY_CACHE_MAX_FILE) return;
   const prev = replayCache.get(path);
-  if (prev) { replayCache.delete(path); replayCacheBytes -= prev.size; }
-  replayCache.set(path, { size, mtimeMs, events });
-  replayCacheBytes += size;
+  if (prev) { replayCache.delete(path); replayCacheBytes -= prev.kept; }
+  replayCache.set(path, { size, mtimeMs, events, kept });
+  replayCacheBytes += kept;
   for (const [k, v] of replayCache) {
     if (replayCacheBytes <= REPLAY_CACHE_MAX_TOTAL) break;
-    replayCache.delete(k); replayCacheBytes -= v.size;
+    replayCache.delete(k); replayCacheBytes -= v.kept;
   }
+}
+
+// Image blocks keep their type and media_type, lose the base64 payload. Nested arrays (a tool result
+// holding text + image blocks) are walked one level, which is the only shape the CLI writes.
+function stripImageData(content: any, stats?: { imageBytes: number }): any {
+  if (!Array.isArray(content)) return content;
+  let changed = false;
+  const out = content.map((b: any) => {
+    if (b?.type === "image" && b.source && typeof b.source.data === "string") {
+      changed = true;
+      if (stats) stats.imageBytes += b.source.data.length;
+      return { type: "image", source: { type: b.source.type, media_type: b.source.media_type } };
+    }
+    return b;
+  });
+  return changed ? out : content;
 }
 
 // Parses a session .jsonl into the normalized events the front-end already renders. Callers get
@@ -1742,13 +2038,23 @@ export async function replayTranscript(path: string): Promise<AppEvent[]> {
     replayCache.delete(path); replayCache.set(path, hit); // LRU touch
     return hit.events.slice();
   }
-  const out = await parseTranscript(path);
+  const key = `${path}\0${size}\0${mtimeMs}`;
+  let p = replayInflight.get(key);
+  if (!p) {
+    p = (async () => {
+      const stats = { imageBytes: 0 };
+      const events = await parseTranscript(path, stats);
+      return { events, kept: Math.max(0, size - stats.imageBytes) };
+    })().finally(() => replayInflight.delete(key));
+    replayInflight.set(key, p);
+  }
+  const { events: out, kept } = await p;
   // An empty result from a non-empty file is a failed or racing read, not a parse: do not pin it.
-  if (size >= 0 && (out.length > 0 || size === 0)) replayCacheRemember(path, size, mtimeMs, out);
+  if (size >= 0 && (out.length > 0 || size === 0)) replayCacheRemember(path, size, mtimeMs, out, kept);
   return out.slice();
 }
 
-async function parseTranscript(path: string): Promise<AppEvent[]> {
+async function parseTranscript(path: string, stats: { imageBytes: number } = { imageBytes: 0 }): Promise<AppEvent[]> {
   const out: AppEvent[] = [];
   const askToolIds = new Set<string>(); // tool_use ids of ask_user calls -> render as ask cards, not raw tool cards
   // Per-turn accumulators so the reloaded footer matches the live one: a turn can span several
@@ -1757,6 +2063,7 @@ async function parseTranscript(path: string): Promise<AppEvent[]> {
   // take context from the last response. Reset at each user/compact boundary. turnStartTs powers a
   // real "Worked for" from transcript timestamps (live has duration_ms; replay doesn't).
   let turnOut = 0, turnThink = 0, turnStartTs = 0, apiErrors = 0;
+  const rowState: RowState = { stamped: false }; // set once a human-stamped row is seen (user-rows.ts)
   let lastModel = ""; // the model of the last real assistant message: what the selector should show for a cold conversation
   let text: string;
   try { text = await Bun.file(path).text(); } catch { return out; }
@@ -1806,17 +2113,18 @@ async function parseTranscript(path: string): Promise<AppEvent[]> {
         if (toolResults.length) {
           for (const b of toolResults) {
             if (askToolIds.has(b.tool_use_id)) out.push({ t: "ask_done", askId: b.tool_use_id, answer: textOfContent(b.content) }); // the answer to an ask_user
-            else out.push({ t: "tool_result", id: b.tool_use_id, content: b.content, isError: !!b.is_error });
+            else out.push({ t: "tool_result", id: b.tool_use_id, content: stripImageData(b.content, stats), isError: !!b.is_error });
           }
           continue;
         }
       }
       const txt = textOfContent(c).replace(HIDDEN_STRIP, ""); // hide the appended voice-mode directive
-      if (o.isMeta && IMAGE_NOTE_RE.test(txt.trim())) continue;
       const sk = skillLoadName(txt);
-      if (sk) out.push({ t: "notice", kind: "skill", text: sk }); // loaded skill -> compact card, not the raw file
-      else if (o.isMeta && RESUME_PROMPT_RE.test(txt.trim())) out.push({ t: "notice", kind: "info", text: "Resumed after a service restart. The interrupted turn was picked up automatically." });
-      else if (txt.trim() && !txt.startsWith("<")) {
+      if (sk) { out.push({ t: "notice", kind: "skill", text: sk }); continue; } // loaded skill -> compact card, not the raw file
+      if (o.isMeta && RESUME_PROMPT_RE.test(txt.trim())) { out.push({ t: "notice", kind: "info", text: "Resumed after a service restart. The interrupted turn was picked up automatically." }); continue; }
+      const v = classifyUserRow(txt, o.origin, !!o.isMeta, rowState);
+      if (v.kind === "notice") out.push({ t: "notice", kind: "info", text: v.text });
+      else if (v.kind === "user") {
         // New user turn -> reset the per-turn token/duration accumulators.
         turnOut = 0; turnThink = 0; apiErrors = 0; turnStartTs = o.timestamp ? Date.parse(o.timestamp) || 0 : 0;
         out.push({ t: "user", text: txt, ...(o.uuid ? { uuid: String(o.uuid) } : {}) }); // uuid: edit/delete target this exact entry
@@ -1832,7 +2140,8 @@ async function parseTranscript(path: string): Promise<AppEvent[]> {
           out.push({ t: "notice", kind: "info", text: limitNoticeText(at) });
           continue;
         }
-        if (API_ERROR_RE.test(t.trim())) { out.push({ t: "notice", kind: "info", text: t.trim() }); continue; }
+        // Any other synthetic text is not Claude's words either: one grey line, never a reply.
+        if (t.trim()) { out.push({ t: "notice", kind: "info", text: API_ERROR_RE.test(t.trim()) ? t.trim() : noticeText(t) }); continue; }
       }
       if (msg.model && msg.model !== "<synthetic>") lastModel = String(msg.model);
       const blocks = (msg.content as any[]) || [];
@@ -1869,7 +2178,16 @@ async function parseTranscript(path: string): Promise<AppEvent[]> {
       // Not a turn boundary (the accumulators keep running) and not an edit target, hence midTurn.
       const a = o.attachment;
       const txt = textOfContent(a.prompt).replace(HIDDEN_STRIP, "");
-      if (txt.trim() && !txt.startsWith("<")) out.push({ t: "user", text: txt, midTurn: true, ...(a.source_uuid ? { uuid: String(a.source_uuid) } : {}) });
+      // A wake or [auto] turn that landed mid-turn arrives here, not as a user row.
+      const v = classifyUserRow(txt, a.origin ?? o.origin, !!(a.isMeta ?? o.isMeta), rowState);
+      if (v.kind === "notice") out.push({ t: "notice", kind: "info", text: v.text });
+      else if (v.kind === "user") out.push({ t: "user", text: txt, midTurn: true, ...(a.source_uuid ? { uuid: String(a.source_uuid) } : {}) });
+    } else if (o.type === "system" && hookBlockNotice(o)) {
+      // The blocked message first, then why. A grey line, not a bubble: the block record carries no
+      // origin stamp, so nothing on disk proves a person typed it (user-rows.ts).
+      const txt = hookBlockedPrompt(o);
+      if (txt && !txt.startsWith("<")) out.push({ t: "notice", kind: "info", text: noticeText(txt) });
+      out.push({ t: "notice", kind: "error", text: hookBlockNotice(o)! });
     } else if (o.type === "system" && o.subtype === "task_notification" && o.tool_use_id) {
       out.push({ t: "agent_done", id: String(o.tool_use_id), status: o.status || "completed", summary: o.summary ? String(o.summary).slice(0, 400) : undefined });
     } else if (o.type === "system" && o.subtype === "compact_boundary") {
@@ -1903,6 +2221,7 @@ export interface SubscriptionUsage {
 }
 
 const SUB_CWD = "/tmp/ct-usage"; // -tmp-ct-usage project -> excluded from the conversation list
+// Both meters only use rate limits. Including behaviors scans a week of transcripts per poll.
 const SUB_TTL = 90_000; // a rate-limit window moves slowly; 90s is plenty fresh
 let ctrlQuery: any = null;
 let ctrlReady: Promise<void> | null = null;
@@ -1920,8 +2239,12 @@ function startControlQuery() {
   try { mkdirSync(SUB_CWD, { recursive: true }); } catch { /* */ }
   let release = () => {};
   const gen = (async function* (): AsyncGenerator<SDKUserMessage> { await new Promise<void>((r) => { release = r; }); })();
-  const env = existsSync(join(SUB_CONFIG_DIR, ".credentials.json")) ? { ...process.env, CLAUDE_CONFIG_DIR: SUB_CONFIG_DIR } : undefined;
-  const q: any = query({ prompt: gen, options: { cwd: SUB_CWD, permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true, ...(env ? { env } : {}) } });
+  // applyPlanEnv puts the active plan's token in process.env, and an env token overrides the config
+  // dir login. A setup token cannot read usage, so it must never reach this query (2026-11-28 12:24:
+  // the host switched to a connected plan and the shared limits read "unavailable" for 22 h).
+  const env: Record<string, string | undefined> = { ...process.env, CLAUDE_CODE_OAUTH_TOKEN: undefined, CT_PLAN: undefined };
+  if (existsSync(join(SUB_CONFIG_DIR, ".credentials.json"))) env.CLAUDE_CONFIG_DIR = SUB_CONFIG_DIR;
+  const q: any = query({ prompt: gen, options: { cwd: SUB_CWD, permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true, env } });
   ctrlQuery = q;
   ctrlReady = new Promise<void>((resolve) => {
     (async () => {
@@ -1932,27 +2255,88 @@ function startControlQuery() {
   });
 }
 
+function parseUsage(u: any): SubscriptionUsage {
+  const rl = u?.rate_limits || {};
+  const win = (w: any): SubscriptionWindow | null => (w ? { utilization: typeof w.utilization === "number" ? w.utilization : null, resetsAt: w.resets_at || null } : null);
+  const modelScoped: ModelScopedWindow[] = Array.isArray(rl.model_scoped)
+    ? rl.model_scoped.map((m: any) => ({ displayName: String(m?.display_name || ""), utilization: typeof m?.utilization === "number" ? m.utilization : null, resetsAt: m?.resets_at || null }))
+    : [];
+  return {
+    available: !!u?.rate_limits_available, subscription: u?.subscription_type || null,
+    fiveHour: win(rl.five_hour), sevenDay: win(rl.seven_day),
+    sevenDayOauthApps: win(rl.seven_day_oauth_apps), sevenDayOpus: win(rl.seven_day_opus), sevenDaySonnet: win(rl.seven_day_sonnet),
+    modelScoped, fetchedAt: Date.now(),
+  };
+}
+
+function closeControlQuery(): void {
+  const q = ctrlQuery; ctrlQuery = null; ctrlReady = null;
+  try { q?.close?.(); } catch { /* gone */ }
+}
+
 async function refreshSubscriptionUsage(): Promise<void> {
   if (subRefreshing) return;
   subRefreshing = true;
   try {
+    // The process keeps the token it started with: renew a token near expiry, then restart it.
+    if (loginExpiresSoon(SUB_CONFIG_DIR)) { await renewLogin(SUB_CONFIG_DIR); closeControlQuery(); }
     if (!ctrlQuery) startControlQuery();
     await Promise.race([ctrlReady, new Promise((r) => setTimeout(r, 8000))]);
     if (!ctrlQuery) return;
-    const u: any = await ctrlQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET();
-    const rl = u?.rate_limits || {};
-    const win = (w: any): SubscriptionWindow | null => (w ? { utilization: typeof w.utilization === "number" ? w.utilization : null, resetsAt: w.resets_at || null } : null);
-    const modelScoped: ModelScopedWindow[] = Array.isArray(rl.model_scoped)
-      ? rl.model_scoped.map((m: any) => ({ displayName: String(m?.display_name || ""), utilization: typeof m?.utilization === "number" ? m.utilization : null, resetsAt: m?.resets_at || null }))
-      : [];
-    subCache = {
-      available: !!u?.rate_limits_available, subscription: u?.subscription_type || null,
-      fiveHour: win(rl.five_hour), sevenDay: win(rl.seven_day),
-      sevenDayOauthApps: win(rl.seven_day_oauth_apps), sevenDayOpus: win(rl.seven_day_opus), sevenDaySonnet: win(rl.seven_day_sonnet),
-      modelScoped, fetchedAt: Date.now(),
-    };
+    const u = parseUsage(await ctrlQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }));
+    if (!u.available) {
+      // An expired in-memory token reads as unavailable, not as an error: renew and restart next tick.
+      console.error("[usage] shared limits unavailable; renewing login and restarting the control query");
+      await renewLogin(SUB_CONFIG_DIR); closeControlQuery();
+      if (subCache?.available) return; // keep the last good reading until the restart lands
+    }
+    subCache = u;
   } catch { /* keep the last snapshot */ }
   finally { subRefreshing = false; }
+}
+
+// Per connected plan: its own control query on that plan's full-login config dir (an env token
+// cannot read usage), one per plan id, cached per plan. The CLI refreshes the login's token as a
+// side effect of the call, so polling also keeps planToken() fresh.
+const planCtl = new Map<string, any>();
+async function fetchPlanUsage(id: string): Promise<SubscriptionUsage | null> {
+  if (!isLoginPlan(id)) return null;
+  try { mkdirSync(SUB_CWD, { recursive: true }); } catch { /* */ }
+  const dir = loginDir(homedir(), id);
+  const closePlanCtl = () => { const old = planCtl.get(id); planCtl.delete(id); try { old?.close?.(); } catch { /* gone */ } };
+  if (loginExpiresSoon(dir)) { await renewLogin(dir); closePlanCtl(); }
+  let q = planCtl.get(id);
+  if (!q) {
+    let release = () => {};
+    const gen = (async function* (): AsyncGenerator<SDKUserMessage> { await new Promise<void>((r) => { release = r; }); })();
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: loginDir(homedir(), id), CLAUDE_CODE_OAUTH_TOKEN: undefined, CT_PLAN: undefined };
+    q = query({ prompt: gen, options: { cwd: SUB_CWD, permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true, env } as any });
+    planCtl.set(id, q);
+    const ready = new Promise<void>((resolve) => {
+      (async () => {
+        try { for await (const m of q) { if ((m as any)?.type === "system" && (m as any)?.subtype === "init") resolve(); } }
+        catch { /* control query died */ }
+        finally { if (planCtl.get(id) === q) planCtl.delete(id); release(); resolve(); }
+      })();
+    });
+    await Promise.race([ready, new Promise((r) => setTimeout(r, 8000))]);
+  }
+  const u = parseUsage(await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }));
+  if (!u.available) { console.error("[usage] plan limits unavailable; renewing login and restarting:", id); await renewLogin(dir); closePlanCtl(); }
+  return u.available ? u : null;
+}
+const planUsageCache = makeUsageCache<SubscriptionUsage>(fetchPlanUsage, SUB_TTL);
+// The connected plan's own limits, non-blocking (null until the first fetch lands).
+export const getPlanUsage = (id: string): SubscriptionUsage | null => planUsageCache.get(id);
+export function dropPlanUsage(id: string): void {
+  planUsageCache.drop(id);
+  const q = planCtl.get(id); planCtl.delete(id);
+  try { q?.close?.(); } catch { /* gone */ }
+}
+// Called on a timer: reads every login plan's usage, which also makes the CLI refresh its token.
+export async function refreshLoginPlans(): Promise<void> {
+  const soon = await refreshExpiringPlans((id) => planUsageCache.refresh(id)); // expiring first
+  for (const p of readPlans()) if (isLoginPlan(p.id) && !soon.includes(p.id)) await planUsageCache.refresh(p.id);
 }
 
 // Non-blocking: returns whatever we have now and kicks a background refresh when the snapshot is

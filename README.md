@@ -125,7 +125,11 @@ Nothing scrapes transcripts except the collector; the server only reads the data
 
 ## Quick start
 
+Build the web client from source before starting the server. Repeat the install and build after pulling changes. The build copies the pinned PDF.js reader and worker into the assets directory.
+
 ```bash
+bun install --frozen-lockfile
+bun run build:app
 cp config.example.json config.json     # then edit it
 sudo mkdir -p /var/lib/claude-terminal  # or wherever your "db" points
 bun run server.ts                       # serves the terminal API + dashboard
@@ -137,6 +141,12 @@ Minimal `config.json`:
 ```json
 { "owner": "me", "dataDir": "/home/me/.claude/projects", "db": "/var/lib/claude-terminal/usage.db" }
 ```
+
+### File Album and Projects
+
+Run `python3 file-album.py` as the owner to initialize the private catalog and project settings. The script reads folders under `~/work` and stores its index in `~/.local/state/file-album`. Keep that directory outside Git. To refresh the catalog every minute, adapt the user and paths in `deploy/ct-file-album.service` to the installation, then install it alongside `deploy/ct-file-album.timer` and enable the timer.
+
+In the sidebar, choose **Projects** to add an existing folder. New chats use the selected folder. Organizing an existing chat preserves its working directory. Chat checklist selections and sidebar order are stored in the browser.
 
 ## Configuration
 
@@ -162,8 +172,10 @@ Minimal `config.json`:
 | `themeColor` / `bgColor` | PWA theme + background colors |
 | `vapidSubject` | `mailto:` contact for the VAPID keypair (push identification) |
 | `stateDir` | where the VAPID keypair + push subscriptions are stored (default `~/.claude`) |
-| `spawnCwd` | default working dir for a spawned task tab when the request names none (default `$HOME`; set it to an already-trusted root like a files root or `/workspace`) |
-| `spawnHelper` | path to the `claude-spawn` script the spawn endpoint shells out to (default: `~/.local/bin/claude-spawn`, else `/usr/local/bin/claude-spawn`) |
+| `appNoDelete` | disable chat deletion for this instance |
+| `exportGroups` | group usage rows by account ID, for example `{"owner":{"name":"Team","members":["owner","guest"]}}` |
+| `wrappedSources` | optional paths for additional Claude, Codex and Claude.ai history, described in `wrapped-extra.ts` |
+| `spawnCwd` | default working dir for a spawned task chat when the request names none (default `$HOME`) |
 
 VAPID keys are generated on first run into `stateDir/claude-terminal-vapid.json` (keep this; regenerating orphans every subscribed device). Push subscriptions live in `stateDir/claude-terminal-push.json`. Neither belongs in the repo.
 
@@ -221,38 +233,34 @@ Endpoints (all under the terminal prefix; owner-gated except where noted): `GET 
 
 </details>
 
-## Spawning a task into a new tab
+## Spawning a task into a new chat
 
 <details>
 <summary>CLI, HTTP API and session behavior</summary>
 
-You can spin off a new tab that runs a fresh, detached Claude on a task. The tab appears in the tab bar; open it any time to watch, and it keeps working whether or not anyone is looking. Because each tab is just a tmux session and the ttyd wrapper attaches with `new-session -A`, opening the tab attaches to the already-running session, it never restarts the work.
-
-There are two ways in, both backed by the same `bin/claude-spawn` script (install it to `~/.local/bin/claude-spawn`):
+You can spin off a NEW chat that runs a fresh, detached Claude on a task. It is an ordinary chat in
+the chat page (`/app`): the server starts its one process, so you can read it and type into it
+there. A spawn is not a terminal tab. (It was one until 2026-11-21; the chat page then resumed the
+tab's session in a second process when a message was typed for it.)
 
 ```bash
-# CLI: from your own shell, or from inside a Claude session via its Bash tool
+# CLI: from your own shell, or from inside a Claude session via its Bash tool.
+# Install bin/claude-spawn to ~/.local/bin/claude-spawn. It is a thin client of the route below.
 claude-spawn --prompt "port the auth module to the new API and run the tests"
 claude-spawn --name deploy --cwd /srv/app --prompt-file ./task.md
 ```
 
 ```bash
-# HTTP: owner-gated, same as the other terminal endpoints. This is what lets it work
-# inside guest containers, where the in-container sidecar owns session creation.
+# HTTP: owner-gated, same as the other endpoints.
 curl -s -X POST http://127.0.0.1:7682/sessions/spawn \
-  -H 'content-type: application/json' \
+  -H 'content-type: application/json' -H 'Remote-User: me' \
   -d '{"prompt":"run the full test suite and fix any failures","name":"tests","cwd":"/srv/app"}'
-# -> {"id":"tests"}   (the tab id; open /tty/?arg=tests to watch it)
+# -> {"id":"tests","sessionId":"<uuid>"}   (open /app?c=<uuid>)
 ```
 
-`name` and `cwd` are optional (`name` defaults to a generated `spawn-<time>-<rand>` id; `cwd` defaults to `spawnCwd`, else `$HOME`). The reply's `id` is registered as a pending tab so the chip shows instantly.
-
-Two things the script handles that make this reliable:
-
-- `claude "<prompt>"` in an interactive pty submits the prompt on its own (it doesn't just pre-fill the input box), so the spawned session starts working with no keystroke injection.
-- The script pre-seeds workspace trust. The trust dialog is not skipped in interactive mode, so a cwd with no trusted ancestor would otherwise block forever on "Is this a project you trust?". The script seeds `hasTrustDialogAccepted` for the cwd in `~/.claude.json` before launching (a no-op when the cwd or an ancestor is already trusted). The spawned Claude runs with `--dangerously-skip-permissions`, so pre-trusting the cwd is consistent with that autonomy.
-
-The prompt is passed to tmux as a single literal argv element (tmux execs a multi-arg command directly, no shell), so there's no quoting hazard even for long multi-line prompts, and the pane command is `/bin/bash -c '…'` (naming the interpreter explicitly) so it works under a `nologin` runtime user too. PATH is prepended with `~/.local/bin` inside that wrapper so the spawned Claude finds its own tools, and `claude` is resolved via PATH so the same script works on a host and inside a container. The tmux socket follows `TMUX_TMPDIR` (default `/tmp`, matching the sidecar).
+`name`, `cwd` and `model` are optional (`name` defaults to a generated `spawn-<time>-<rand>` id;
+`cwd` defaults to `spawnCwd`, else `$HOME`). The spawned process runs with `--name <name>` and
+`CLAUDE_SPAWNED_TAB=<name>` in its environment, also after a resume.
 
 </details>
 
@@ -272,6 +280,22 @@ Deploy (front door): the sidecar serves `/app*`, but your reverse proxy must rou
 Shipping updates (the PWA-doesn't-go-stale part): `bun run app/build.ts` (aka `bun run build:app`) builds `main-<hash>.js` + `styles-<hash>.css`, writes `public/app/version.txt` (the JS content hash), and regenerates `index.html` pointing at the hashed files. Hashed assets are served `immutable` (a new deploy is a new URL, so no cache can serve stale JS); `index.html` and `/app/api/version` are `no-store`. `/app/api/version` reads `version.txt` fresh on each request, so **a rebuild alone ships the update; no service restart needed**. Any fresh load gets the new bundle; an already-open tab or installed PWA polls `/app/api/version` every 60s and shows a "Reload" toast (which clears Cache Storage and reloads; it does not touch the shared push service worker). This is FTA-Buddy's version-poll + reload-toast pattern, without its cache-first shell precache.
 
 </details>
+
+### Wrapped (`/app?wrapped=1`, drawer item "Wrapped <year>")
+
+A Stories-style yearly recap. `GET /app/api/wrapped?year=` returns the cached result, or starts
+`wrapped-scan.ts` as a detached, niced process (single-flight, re-run when the result is over 24 h
+old in the current year; `POST /app/api/wrapped/scan` forces one). The scanner reads this install's
+own transcripts (file list from `transcripts.ts`), `history.jsonl` and `usage.db` (read only). Output and a per-file cache
+go to `wrappedDir`, else the directory of `db`, else `stateDir`, else `~/.claude`. Config keys:
+`timezone` (IANA, default the box's), `wrappedDir`. A slide whose data is missing
+is skipped. The share card is drawn from the `share` block only: no prompts, no project names.
+Only human sessions count: a prompt is a row `user-rows.ts` calls the user's that also carries proof of a person
+(a human stamp, the app's turn context, or the terminal entrypoint); sessions with none, subagents of such
+sessions, `historyHide` cwds and `claude-spawn` briefs are left out of every number. Tokens come from those
+transcripts; `usage.db` fills only the days before the first transcript. From Dec 1 to Jan 31 (January shows the
+previous year) `GET /app/api/wrapped/prompt` says whether to offer Wrapped and `POST /app/api/wrapped/seen`
+records `opened` or `dismissed` in `wrapped-<user>-<year>.seen.json`.
 
 ### Hands-free voice mode
 

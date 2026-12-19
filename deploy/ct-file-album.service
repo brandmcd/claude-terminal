@@ -1,0 +1,15 @@
+[Unit]
+Description=Refresh private chat file album
+[Service]
+Type=oneshot
+User=ctuser
+ExecStart=/usr/bin/python3 /srv/claude-terminal/file-album.py
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=15%
+MemoryMax=96M
+TimeoutStartSec=20
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/home/ctuser/.local/state/file-album
+PrivateNetwork=yes
