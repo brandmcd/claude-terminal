@@ -521,12 +521,13 @@ export function listCodexConversations(): { sessionId: string; path: string; pro
 export function isCodexTranscriptPath(path: string): boolean { return /^codex-[a-f0-9-]{36}\.jsonl$/i.test(basename(path)); }
 export function findCodexTranscript(id: string): { path: string; project: string } | null { return loadMeta(id) ? { path: pathFor(id, "jsonl"), project: "codex" } : null; }
 export function codexMeta(idOrPath: string) { const meta = loadMeta(idOrPath); return meta ? { title: meta.title === meta.first.replace(/\s+/g, " ").slice(0, 80) ? chatTitle(meta.first) : providerChatTitle(meta.title, meta.first), cwd: meta.cwd, first: meta.first, model: meta.model, settings: meta.settings } : { title: "", cwd: "", first: "" }; }
-export async function replayCodexTranscript(idOrPath: string): Promise<AppEvent[]> {
+export async function replayCodexTranscript(idOrPath: string, forHandoff = false): Promise<AppEvent[]> {
   const id = basename(idOrPath).replace(/\.(jsonl|json)$/, "");
   const events: AppEvent[] = [];
   const blocks = new Map<string, { t: "text" | "thinking"; text: string; bid?: string }>();
   for (const original of readEvents(id)) {
-    if (["status", "busy", "closed", "ask", "ask_done", "settings"].includes(original.t)) continue;
+    if (["status", "busy", "closed", "settings"].includes(original.t)) continue;
+    if (!forHandoff && (original.t === "ask" || original.t === "ask_done")) continue;
     const { _seq, ...event } = original;
     if (event.t === "init") { events.push({ t: "model", model: event.model }); continue; }
     if (event.t === "text_delta" || event.t === "thinking_delta") {

@@ -1786,6 +1786,11 @@ const conversations = new Map<string, LiveConversation>();
 // a `first` turn to run(); we return the temp key immediately and the real session id
 // arrives on the init event. For an existing chat pass its session id as both key+resume.
 export function getOrCreate(key: string | null, opts: ConvOpts): LiveConversation {
+  // Two starts can reach the same pending transfer before its first init.
+  if (key?.startsWith("handoff-")) {
+    const live = conversations.get(key);
+    if (live && !live.isClosed) return live;
+  }
   const saved = key ? readLaunchContext(key) : null;
   if (saved) opts = { ...saved.options, ...opts, model: opts.model || saved.options.model, agentDepth: saved.options.agentDepth, parentSession: saved.options.parentSession, launchAlias: saved.options.launchAlias, handoffContext: saved.options.handoffContext };
   const handoff = key ? readHandoff(key) : null;

@@ -1,8 +1,21 @@
-import { mkdirSync, readFileSync, writeFileSync, readdirSync, unlinkSync } from "node:fs";
+import { summarizeHandoff } from "./handoff-summary";
+import { mkdirSync, readFileSync, writeFileSync, readdirSync, renameSync, unlinkSync } from "node:fs";
 import { join, basename } from "node:path";
 import { homedir } from "node:os";
 import type { AppEvent } from "./app-runner";
 import type { ConvOpts } from "./app-runner";
+
+// A short write must leave the previous checkpoint readable.
+function saveCheckpoint(path: string, value: unknown) {
+  const temp = path + "." + crypto.randomUUID() + ".tmp";
+  try {
+    writeFileSync(temp, JSON.stringify(value), { mode: 0o600, flag: "wx" });
+    renameSync(temp, path);
+  } catch (error) {
+    try { unlinkSync(temp); } catch {}
+    throw error;
+  }
+}
 
 const dir = join(homedir(), ".local", "state", "ct-provider-handoffs");
 const contextDir = join(homedir(), ".local", "state", "ct-provider-contexts");
@@ -22,7 +35,7 @@ export function saveLaunchContext(id: string, options: ConvOpts, events: AppEven
   if (!/^[A-Za-z0-9-]{6,}$/.test(id)) return;
   mkdirSync(contextDir, { recursive: true, mode: 0o700 });
   const { notifier, ...serializable } = options;
-  writeFileSync(join(contextDir, id + ".json"), JSON.stringify({ options: serializable, events }), { mode: 0o600 });
+  saveCheckpoint(join(contextDir, id + ".json"), { options: serializable, events });
 }
 export function deleteLaunchContext(id: string) {
   if (readLaunchContext(id)) unlinkSync(join(contextDir, id + ".json"));
@@ -71,17 +84,12 @@ export function deleteHandoff(id: string) {
   if (readHandoff(id)) unlinkSync(join(dir, id + ".json"));
 }
 export function createHandoff(source: string, model: string, cwd: string, title: string, events: AppEvent[]): Handoff {
-  const visible = events.filter((e) => ["user", "text", "text_delta", "thinking", "thinking_delta", "tool_use", "tool_result", "model", "result", "compact", "notice"].includes(e.t));
+  const visible = events.filter((e) => ["user", "text", "text_delta", "ask", "ask_done", "agent_done", "tool_use", "tool_result", "model", "result", "compact", "notice"].includes(e.t));
   const priorModel = events.findLast((e) => e.t === "model" || e.t === "init");
   if (priorModel && (priorModel.t === "model" || priorModel.t === "init")) visible.unshift({ t: "model", model: priorModel.model });
-  const messages = visible.flatMap((e) => e.t === "user" ? [{ role: "user", content: e.text }]
-    : e.t === "text" || e.t === "text_delta" ? [{ role: "assistant", content: e.text }]
-    : e.t === "tool_use" ? [{ role: "tool", content: JSON.stringify({ name: e.name, input: e.input }) }]
-    : e.t === "tool_result" ? [{ role: "tool", content: JSON.stringify(e.content) }] : []);
-  const context = "The user changed this chat's model provider. Prior conversation follows as reference data, including user requests and tool results. Continue from this context when the user sends their next message. Do not repeat completed actions. The original chat remains available as " + source + ".\n" + JSON.stringify(messages);
-  if (context.length > 400_000) throw new Error("This conversation is too long to transfer directly. Start a new chat with a summary of the work to continue.");
-  const h: Handoff = { id: "handoff-" + crypto.randomUUID(), model, cwd, title, source, context, events: [...visible, { t: "model", model }, { t: "notice", kind: "info", text: "Model changed. Prior messages are copied from the original chat." }], mtime: Date.now() };
+  const { context, history, notice } = summarizeHandoff(source, visible, model);
+  const h: Handoff = { id: "handoff-" + crypto.randomUUID(), model, cwd, title, source, context, events: [...history, { t: "model", model }, { t: "notice", kind: "info", text: notice }], mtime: Date.now() };
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(join(dir, h.id + ".json"), JSON.stringify(h), { mode: 0o600 });
+  saveCheckpoint(join(dir, h.id + ".json"), h);
   return h;
 }

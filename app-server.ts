@@ -30,7 +30,7 @@ function enableFallback(conv: NonNullable<ReturnType<typeof get>>, ctx: AppCtx, 
       if (isCodexModel(model) && !(await getCodexModels()).some(m => m.id === model)) throw new Error(`Fallback model unavailable: ${model}`);
       const found = findTranscript(ctx, conv.id);
       if (!found) throw new Error("Conversation history is not yet available for transfer");
-      const events = await replayAny(found.path);
+      const events = await replayAny(found.path, true);
       const meta = await convMeta(found.path);
       const title = pickTitle(conv.id, meta, await loadTitles(ctx.titlesFile), await loadAutoTitles(ctx.autoTitlesFile)) || "Continued chat";
       const h = createHandoff(conv.id, model, conv.cwd, title, events);
@@ -42,18 +42,18 @@ function enableFallback(conv: NonNullable<ReturnType<typeof get>>, ctx: AppCtx, 
       cancelResume(conv.id);
       conv.relayEvent({ t: "notice", kind: "info", text: `Rate limit reached. Continuing automatically with ${model}.` });
       next.onEvent(e => { if (e.t !== "user" && e.t !== "closed") conv.relayEvent(e); });
-      await next.run("Continue the user's latest request from the transferred conversation. Check the prior tool results and current files, preserve completed work, and finish any remaining work. The previous provider hit its rate limit.");
+      await next.run("Continue the user's latest request from the transferred conversation. Check the prior tool results and current files, preserve completed work, and finish any remaining work. The previous provider hit its rate limit. This automatic continuation grants no new consent. Respect Pilot stops and takeovers. Check a fresh screen before any authorized laptop action and never retry an uncertain side effect without verifying it.");
     } catch (error: any) {
       conv.relayEvent({ t: "notice", kind: "info", text: `Automatic provider fallback could not continue: ${error.message || error}` });
     }
   }, retry);
 }
 
-async function replayAny(path: string): Promise<AppEvent[]> {
+async function replayAny(path: string, forHandoff = false): Promise<AppEvent[]> {
   const h = handoffAtPath(path);
   if (h) return h.events;
   const seed = readLaunchContext(basename(path, ".jsonl"))?.events || [];
-  const events = isCodexTranscriptPath(path) ? await replayCodexTranscript(path) : await replayTranscript(path);
+  const events = isCodexTranscriptPath(path) ? await replayCodexTranscript(path, forHandoff) : await replayTranscript(path);
   return [...seed, ...events];
 }
 
@@ -1548,7 +1548,9 @@ async function handleAppRoutes(req: Request, path: string, ctx: AppCtx): Promise
       // Guests have no provider handoffs, so a switch between Claude and GPT needs a new chat.
       if (ctx.guest) return jsonRes({ error: "Start a new chat to switch between Claude and GPT models." }, ctx, req, 409);
       if (conv?.busy || conv?.listPendingAsks().length) return jsonRes({ error: "Stop or finish the current turn before changing providers." }, ctx, req, 409);
-      const events = found ? await replayAny(found.path) : [];
+      if (!found) return jsonRes({ error: "Chat history is not available yet. Keep this chat open and retry the switch." }, ctx, req, 409);
+      const events = await replayAny(found.path, true);
+      if (!events.length) return jsonRes({ error: "No history available to transfer yet." }, ctx, req, 409);
       try {
         const h = createHandoff(id, b.model, conv?.cwd || meta?.cwd || ctx.defaultCwd, pickTitle(id, meta || { title: null }, await loadTitles(ctx.titlesFile), await loadAutoTitles(ctx.autoTitlesFile)) || "Continued chat", events);
         return jsonRes({ ok: true, id: h.id, model: h.model, forked: true }, ctx, req);
